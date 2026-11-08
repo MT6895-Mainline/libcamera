@@ -2,19 +2,19 @@
 #pragma once
 
 #include <cstdint>
-#include <deque>
+#include <cstdio>
 #include <string>
-#include <vector>
 
 namespace libcamera {
 
 /*
- * The 3A bits the server used to run: the AE servo (driven by the AAO
- * statistics of partial-meta-0), the display tone curve and the grey-world
- * chroma offset.  The tone/AWB stages are the same stopgaps as the server's
- * (the real fix belongs in the ISP GGM/LTM blocks of the composed CQ); the AE
- * here is a simplified CWV servo, to be replaced by the vendor pline/target
- * tables next.
+ * The measurements the pipeline runs on every delivered frame: the AE servo
+ * and the software sharpness used by click-to-focus and continuous AF.
+ *
+ * The frame is only read, never modified.  The ISP output is taken as the
+ * image - that is what matches the stock rendering - so the display tone
+ * curve and the grey-world chroma offset the earlier port applied here are
+ * gone.  Tone and white balance belong in the ISP blocks of the composed CQ.
  */
 class Xaga3A
 {
@@ -24,14 +24,12 @@ public:
 	void configure(unsigned int width, unsigned int height, unsigned int fps);
 
 	/*
-	 * Tone curve + chroma offset on a delivered (linear) NV12 frame, and
-	 * the AE servo fed by that frame's own luma.  Returns true when the
-	 * exposure/gain changed, with the new values in the sensor's units
-	 * (lines, BASEGAIN with 1024 = 1x).  The AAO-statistics servo from the
-	 * server comes back once its field calibration is verified.
+	 * Measure one delivered frame.  Returns true when the exposure/gain
+	 * changed, with the new values in the sensor's units (lines, BASEGAIN
+	 * with 8192 = 1x).
 	 */
-	bool postProcess(uint8_t *frame, unsigned int bytes,
-			 int *exposureLines, int *gain);
+	bool processFrame(uint8_t *frame, unsigned int bytes,
+			  int *exposureLines, int *gain);
 
 	/*
 	 * Software sharpness over the autofocus window, measured on the
@@ -54,8 +52,6 @@ public:
 private:
 	unsigned int width_ = 0;
 	unsigned int height_ = 0;
-	std::vector<uint8_t> toneLut_;
-	
 
 	/* AE state */
 	int exposure_ = 976;
@@ -69,9 +65,6 @@ private:
 	int afX_ = 0, afY_ = 0;
 	unsigned int afW_ = 0, afH_ = 0;
 	double swSharp_ = 0.0;
-
-	double awbOffU_ = 0.0;
-	double awbOffV_ = 0.0;
 };
 
 } /* namespace libcamera */

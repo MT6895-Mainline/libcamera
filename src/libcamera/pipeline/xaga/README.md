@@ -46,7 +46,7 @@ sensor.  Only one camera can stream at a time (the ISP has a single session);
 
 ```
 xaga.cpp       PipelineHandler + CameraData + CameraConfiguration
-xaga_3a.cpp    AE servo, display tone curve, grey-world chroma offset
+xaga_3a.cpp    AE servo and software sharpness (measurement only)
 xaga_af.cpp    AFO statistics, lens sweep, continuous mode, click window
 composer/      the in-process CCD composer (C): session handling, per-frame
                CQ composition with the per-size descriptor tables, ACK,

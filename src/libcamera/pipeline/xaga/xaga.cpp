@@ -1912,7 +1912,12 @@ void PipelineHandlerXaga::captureBufferReady(FrameBuffer *buffer)
 	 */
 	data->inFlight_.erase(buffer);
 
-	/* Tone curve + grey-world chroma on the delivered NV12 frame. */
+	/*
+	 * Measure the delivered NV12 frame: the AE servo and the software
+	 * sharpness.  The pixels are left exactly as the ISP wrote them - the
+	 * tone curve and the chroma offset the port used to apply here are
+	 * gone, because the ISP output is what matches the stock rendering.
+	 */
 	if (buffer->planes().size() >= 2 &&
 	    buffer->planes()[0].fd == buffer->planes()[1].fd) {
 		size_t total = 0;
@@ -1951,8 +1956,8 @@ void PipelineHandlerXaga::captureBufferReady(FrameBuffer *buffer)
 			if (getenv("XAGA_NO_POSTPROC"))
 				(void)exp, (void)gain;
 			else {
-				if (data->a3a_.postProcess(static_cast<uint8_t *>(va),
-							   total, &exp, &gain))
+				if (data->a3a_.processFrame(static_cast<uint8_t *>(va),
+							    total, &exp, &gain))
 					data->sensorSetExpGain(exp, gain);
 
 				/*

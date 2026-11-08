@@ -3,7 +3,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstring>
 
 #include <libcamera/base/log.h>
 
@@ -13,19 +12,17 @@ LOG_DEFINE_CATEGORY(Xaga3A)
 
 namespace {
 
-/* The server's defaults (server/xaga_serve.c.inc). */
-constexpr double kToneGamma = 2.2;
-constexpr double kTonePedestal = 21.0;
-constexpr double kToneBlack = 0.012;
-constexpr double kToneContrast = 1.10;
-constexpr double kAwbSmooth = 0.25;	/* fraction of the residual per frame */
-constexpr double kAwbClamp = 40.0;
 constexpr double kFlickerNs = 10e6;	/* 100 Hz mains half period */
 constexpr int kGainUnity = 8192;	/* the sensor's BASEGAIN unit */
 constexpr int kGainMax = 32 * kGainUnity;
 /*
- * Linear (ISP output, pedestal included) luma the servo aims at: the tone
- * curve maps ~55 DN above black to a comfortable mid-bright display.
+ * The ISP output carries a black pedestal of ~21 DN, so the servo targets the
+ * pedestal-corrected mean rather than the raw one.
+ */
+constexpr double kBlackPedestal = 21.0;
+/*
+ * Pedestal-corrected luma the servo aims at.  The frame is delivered to the
+ * application exactly as measured, so this is also the mean the image has.
  */
 constexpr double kTargetLinear = 120.0;
 
@@ -38,24 +35,6 @@ void Xaga3A::configure(unsigned int width, unsigned int height, unsigned int fps
 	width_ = width;
 	height_ = height;
 	fps_ = fps ? fps : 30;
-
-	/* Tone LUT, exactly the server's default curve. */
-	toneLut_.resize(256);
-	for (unsigned int v = 0; v < 256; v++) {
-		double x = (static_cast<double>(v) - kTonePedestal) /
-			   (255.0 - kTonePedestal);
-
-		x = std::clamp(x, 0.0, 1.0);
-		if (x > kToneBlack)
-			x = (x - kToneBlack) / (1.0 - kToneBlack);
-		else
-			x = 0.0;
-
-		x = x > 0.0 ? 255.0 * std::exp(std::log(x) / kToneGamma) : 0.0;
-		x = (x - 128.0) * kToneContrast + 128.0;
-		x = std::clamp(x, 0.0, 255.0);
-		toneLut_[v] = static_cast<uint8_t>(x + 0.5);
-	}
 }
 
 void Xaga3A::setAfWindow(int x, int y, unsigned int w, unsigned int h)
@@ -66,20 +45,19 @@ void Xaga3A::setAfWindow(int x, int y, unsigned int w, unsigned int h)
 	afH_ = h;
 }
 
-bool Xaga3A::postProcess(uint8_t *frame, unsigned int bytes,
-			 int *exposureLines, int *gain)
+bool Xaga3A::processFrame(uint8_t *frame, unsigned int bytes,
+			  int *exposureLines, int *gain)
 {
 	const size_t lumaSize = static_cast<size_t>(width_) * height_;
 	bool changed = false;
 
-	if (!frame || bytes < lumaSize + 2)
+	if (!frame || bytes < lumaSize)
 		return false;
 
 	/*
-	 * 0a. Software sharpness over the AF window, before the tone curve
-	 * touches the frame: a brightness-normalised gradient, so it tracks
-	 * focus and not exposure.  Saturated samples are skipped for the same
-	 * reason the server skips them - a clipped block has no contrast.
+	 * 1. Software sharpness over the AF window: a brightness-normalised
+	 * gradient, so it tracks focus and not exposure.  Saturated samples
+	 * are skipped - a clipped block has no contrast.
 	 */
 	{
 		unsigned int x0 = 0, y0 = 0, x1 = width_, y1 = height_;
@@ -120,13 +98,11 @@ bool Xaga3A::postProcess(uint8_t *frame, unsigned int bytes,
 	}
 
 	/*
-	 * 0. AE.  Applied on every frame with a damped step: the sensor takes
+	 * 2. AE.  Applied on every frame with a damped step: the sensor takes
 	 * an exposure about two frames later and the frames in flight still
 	 * carry the old one, so a full-strength correction oscillates.  A 60 %
 	 * step is stable against that delay and still converges in a handful of
-	 * frames, which is what makes it feel like the server's per-frame AE
-	 * again (the earlier version averaged eight frames and then waited
-	 * eight more, which was correct but visibly slow).
+	 * frames.
 	 */
 	{
 		unsigned long long sum = 0;
@@ -138,7 +114,7 @@ bool Xaga3A::postProcess(uint8_t *frame, unsigned int bytes,
 		}
 
 		if (n) {
-			double mean = static_cast<double>(sum) / n - kTonePedestal;
+			double mean = static_cast<double>(sum) / n - kBlackPedestal;
 
 			if (mean < 1.0)
 				mean = 1.0;
@@ -184,48 +160,6 @@ bool Xaga3A::postProcess(uint8_t *frame, unsigned int bytes,
 			}
 		}
 	}
-
-	/* 1. Grey-world chroma offset (the ISP white balance is fixed). */
-	uint8_t *uv = frame + lumaSize;
-	const unsigned int uvLen = bytes - lumaSize;
-	double sumU = 0.0, sumV = 0.0;
-	size_t n = 0;
-
-	for (size_t i = 0; i + 1 < uvLen; i += 16) {
-		sumU += static_cast<int>(uv[i]) - 128;
-		sumV += static_cast<int>(uv[i + 1]) - 128;
-		n++;
-	}
-
-	if (n) {
-		/*
-		 * The ISP writes a fresh (uncorrected) chroma plane every frame,
-		 * so the offset must converge on the absolute value that nulls
-		 * the measured cast - integrating the residual would wind it up
-		 * to the clamp.
-		 */
-		const double targetU = -(sumU / n);
-		const double targetV = -(sumV / n);
-
-		awbOffU_ += (targetU - awbOffU_) * kAwbSmooth;
-		awbOffV_ += (targetV - awbOffV_) * kAwbSmooth;
-		awbOffU_ = std::clamp(awbOffU_, -kAwbClamp, kAwbClamp);
-		awbOffV_ = std::clamp(awbOffV_, -kAwbClamp, kAwbClamp);
-
-		for (size_t i = 0; i + 1 < uvLen; i += 2) {
-			int u = static_cast<int>(uv[i]) - 128 +
-				static_cast<int>(awbOffU_ + 0.5);
-			int v = static_cast<int>(uv[i + 1]) - 128 +
-				static_cast<int>(awbOffV_ + 0.5);
-
-			uv[i] = static_cast<uint8_t>(std::clamp(u, -128, 127) + 128);
-			uv[i + 1] = static_cast<uint8_t>(std::clamp(v, -128, 127) + 128);
-		}
-	}
-
-	/* 2. Tone curve on luma. */
-	for (size_t i = 0; i < lumaSize; i++)
-		frame[i] = toneLut_[frame[i]];
 
 	return changed;
 }
