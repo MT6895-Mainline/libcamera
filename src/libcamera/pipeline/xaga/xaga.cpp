@@ -190,8 +190,8 @@ std::string dmaHeapPath()
 }
 
 constexpr int kDefaultExposure = 8000;
-constexpr int kDefaultGain = 8192;	/* 8192 = 1x on this sensor */
-constexpr int kGainUnity = 8192;
+constexpr int kDefaultGain = 1024;	/* BASEGAIN, 1024 = 1x on this sensor */
+constexpr int kGainUnity = 1024;
 
 /*
  * Access to the raw ioctls the MTK driver needs.  Everything that libcamera's
@@ -355,6 +355,9 @@ public:
 	int loadMetaBlob();
 
 	void sensorSetExpGain(int exposure, int gain);
+
+	unsigned int frameLength() const { return frameLength_; }
+	double lineTimeNs() const { return lineTimeNs_; }
 	void applyAfControls(const ControlList &controls);
 	void sensorApplyDefault();
 	void applyControls(const ControlList &controls);
@@ -390,6 +393,7 @@ public:
 	 * sensor stretch the frame time, which silently halves the frame rate.
 	 */
 	unsigned int frameLength_ = 0;
+	double lineTimeNs_ = 0.0;
 
 	std::vector<XagaMem> metaBufs_;
 	std::array<std::vector<XagaMem>, kStatsNodes> statsBufs_;
@@ -840,11 +844,22 @@ int XagaCameraData::resourceCalc()
 
 	frameLength_ = sensorSize_.height + (unsigned int)vblank;
 
+	/*
+	 * Line time from the mode's own frame interval and frame length:
+	 * 4:3 30 fps is 10/300 s over 4760 lines (7.0 us), the 16:9 60 fps
+	 * mode is 10/600 s over 3988 lines (4.18 us).  Using this instead of
+	 * fps x frameLength is what keeps the AE's 10 ms cap honest per mode.
+	 */
+	lineTimeNs_ = (1e9 * static_cast<double>(fi.interval.numerator) /
+		       static_cast<double>(fi.interval.denominator)) /
+		      static_cast<double>(frameLength_);
+
 	LOG(Xaga, Info) << "Sensor resources: hblank=" << hblank
 			<< " vblank=" << vblank << " pixel_rate=" << pixelRate
 			<< " interval=" << fi.interval.numerator << "/"
 			<< fi.interval.denominator << ", frame length "
-			<< frameLength_ << " lines";
+			<< frameLength_ << " lines, line time "
+			<< lineTimeNs_ << " ns";
 
 	if (!hblank || !vblank || !pixelRate ||
 	    !fi.interval.numerator || !fi.interval.denominator) {
@@ -1544,6 +1559,7 @@ int PipelineHandlerXaga::configure(Camera *camera, CameraConfiguration *config)
 
 	data->a3a_.configure(cfg.size.width, cfg.size.height,
 			      data->info_->scenario == 7 ? 60 : 30);
+	data->a3a_.setSensorTiming(data->frameLength(), data->lineTimeNs());
 	data->af_.configure(cfg.size.width, cfg.size.height, data->info_->af);
 	data->af_.setSwMeter(!getenv("XAGA_AF_HW"));
 
@@ -1943,6 +1959,39 @@ void PipelineHandlerXaga::captureBufferReady(FrameBuffer *buffer)
 		void *va = mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_SHARED,
 				buffer->planes()[0].fd.get(), 0);
 		if (va != MAP_FAILED) {
+			/*
+			 * Debug aid: burn the software AF window into the luma
+			 * plane, so a normal client (plasma-camera) shows exactly
+			 * which pixels the sharpness meter samples.  This is the
+			 * only place the pipeline writes pixels, and it is opt-in.
+			 */
+			if (getenv("XAGA_DRAW_AF_WINDOW")) {
+				int wx, wy;
+				unsigned int ww, wh, sw, sh;
+
+				data->a3a_.afWindowRect(&wx, &wy, &ww, &wh);
+				sw = data->stream_.configuration().size.width;
+				sh = data->stream_.configuration().size.height;
+				if (ww && wh && wx < (int)sw && wy < (int)sh) {
+					uint8_t *luma = static_cast<uint8_t *>(va);
+					unsigned int stride =
+						data->stream_.configuration().stride;
+					unsigned int x1 = std::min(wx + (int)ww, (int)sw);
+					unsigned int y1 = std::min(wy + (int)wh, (int)sh);
+
+					if ((unsigned int)wx < x1 && (unsigned int)wy < y1) {
+						for (unsigned int x = wx; x < x1; x++) {
+							luma[(unsigned int)wy * stride + x] = 235;
+							luma[(y1 - 1) * stride + x] = 235;
+						}
+						for (unsigned int y = wy; y < y1; y++) {
+							luma[y * stride + wx] = 235;
+							luma[y * stride + x1 - 1] = 235;
+						}
+					}
+				}
+			}
+
 			if (stale && data->lastFrame_.size() == total) {
 				memcpy(va, data->lastFrame_.data(), total);
 				if (!data->staleFrames_++)
@@ -2005,6 +2054,13 @@ void PipelineHandlerXaga::captureBufferReady(FrameBuffer *buffer)
 				      static_cast<int32_t>(data->af_.state()));
 	request->_d()->metadata().set(controls::LensPosition,
 				      static_cast<float>(data->af_.lensPosition()));
+	/*
+	 * Focus figure of merit: the software sharpness the AF servo uses, so a
+	 * client (the bring-up panel) can plot the focus curve directly instead
+	 * of scraping debug logs.
+	 */
+	request->_d()->metadata().set(controls::FocusFoM,
+				      static_cast<int32_t>(data->a3a_.swSharpness() * 10000.0));
 
 	completeBuffer(request, buffer);
 	completeRequest(request);

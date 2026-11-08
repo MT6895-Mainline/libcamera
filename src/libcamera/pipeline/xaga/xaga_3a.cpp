@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 
 #include <libcamera/base/log.h>
 
@@ -13,7 +14,7 @@ LOG_DEFINE_CATEGORY(Xaga3A)
 namespace {
 
 constexpr double kFlickerNs = 10e6;	/* 100 Hz mains half period */
-constexpr int kGainUnity = 8192;	/* the sensor's BASEGAIN unit */
+constexpr int kGainUnity = 1024;	/* the sensor's BASEGAIN unit */
 constexpr int kGainMax = 32 * kGainUnity;
 /*
  * The ISP output carries a black pedestal of ~21 DN, so the servo targets the
@@ -23,8 +24,9 @@ constexpr double kBlackPedestal = 21.0;
 /*
  * Pedestal-corrected luma the servo aims at.  The frame is delivered to the
  * application exactly as measured, so this is also the mean the image has.
+ * Overridden by XAGA_AE_TARGET.
  */
-constexpr double kTargetLinear = 120.0;
+constexpr double kTargetDefault = 92.0;
 
 } /* namespace */
 
@@ -35,6 +37,20 @@ void Xaga3A::configure(unsigned int width, unsigned int height, unsigned int fps
 	width_ = width;
 	height_ = height;
 	fps_ = fps ? fps : 30;
+
+	const char *target = getenv("XAGA_AE_TARGET");
+
+	target_ = target && *target ? atof(target) : kTargetDefault;
+	if (target_ < 8.0)
+		target_ = 8.0;
+}
+
+void Xaga3A::setSensorTiming(unsigned int frameLength, double lineTimeNs)
+{
+	if (frameLength)
+		frameLength_ = static_cast<int>(frameLength);
+	if (lineTimeNs > 0.0)
+		lineTimeNs_ = lineTimeNs;
 }
 
 void Xaga3A::setAfWindow(int x, int y, unsigned int w, unsigned int h)
@@ -119,15 +135,12 @@ bool Xaga3A::processFrame(uint8_t *frame, unsigned int bytes,
 			if (mean < 1.0)
 				mean = 1.0;
 
-			double err = std::log2(kTargetLinear / mean);
+			double err = std::log2(target_ / mean);
 
 			err = std::clamp(err, -0.6, 0.6);
 
 			if (std::fabs(err) > 0.10) {
-				const double lineNs =
-					1e9 / (static_cast<double>(fps_) *
-					       frameLength_);
-				const double maxShutter = kFlickerNs / lineNs;
+				const double maxShutter = kFlickerNs / lineTimeNs_;
 				const double maxTotal = maxShutter * kGainMax /
 							kGainUnity;
 				double next = expLog2_ + err * 0.6;
