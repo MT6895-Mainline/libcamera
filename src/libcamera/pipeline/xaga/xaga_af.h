@@ -2,6 +2,8 @@
 #pragma once
 
 #include <cstdint>
+#include <utility>
+#include <vector>
 
 namespace libcamera {
 
@@ -11,10 +13,13 @@ namespace libcamera {
  * LensPosition) are the only interface - the server's /run/xaga-af* files are
  * gone.
  *
- * A manual trigger always runs the full calibrated sweep (16 probes over
- * 430..821, four settle frames each) because a narrow window around a stale
- * position looks confident while the frame is still soft; continuous mode
- * re-triggers the same sweep when the focus value falls 25 % for 3 frames.
+ * A trigger runs a coarse-to-fine sweep by default: six wide probes over
+ * 430..821, a parabola through the best three to jump at the estimated peak,
+ * then three fine probes around it (nine probes, about 2 s at 30 fps).  The
+ * calibrated 16-probe sweep is still available with XAGA_AF_FULL_SWEEP=1.
+ * A short warm-up before the first probe lets the AE settle, since the
+ * sharpness meter reads extra gain as extra detail.  Continuous mode
+ * re-triggers the same search when the focus value falls 25 % for 3 frames.
  */
 class XagaAf
 {
@@ -59,6 +64,8 @@ private:
 	void setLens(int pos);
 	double measure(const uint8_t *stats, unsigned int len) const;
 	void finish();
+	void finishFast();
+	void buildRefinePlan();
 	void tick(double fv);
 
 	int fd_ = -1;
@@ -89,7 +96,19 @@ private:
 	int cafCool_ = 0;
 	unsigned int cafLog_ = 0;
 
+	/*
+	 * Coarse-to-fine search (XAGA_AF_FAST): a few wide probes, a parabola
+	 * through the best three to jump at the estimated peak, then a short
+	 * fine pass around it.  Replaces the 16-probe full sweep.
+	 */
+	bool fast_ = false;
+	int phase_ = 0;
+	std::vector<int> plan_;
+	size_t planIndex_ = 0;
+	std::vector<std::pair<int, double>> probeResults_;
+
 	bool scanning_ = false;
+	int warmup_ = 0;
 	int probeIndex_ = 0;
 	int hold_ = 0;
 	double fv_[16] = {};

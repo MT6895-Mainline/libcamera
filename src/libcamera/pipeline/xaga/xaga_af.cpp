@@ -26,6 +26,9 @@ constexpr int kSweepFar = 430;	/* OTP: 430 = far (10 m) */
 constexpr int kSweepNear = 821;	/* OTP: 821 = macro (10 cm) */
 constexpr int kProbes = 16;
 constexpr int kSettle = 4;	/* frames per probe */
+/* Coarse-to-fine search (XAGA_AF_FAST). */
+constexpr int kCoarseProbes = 6;
+constexpr int kFineStep = 25;
 /* A probe grid with no contrast at all (flat subject) scores this little. */
 constexpr double kMinUsableFv = 0.02;
 /* Frame budget for one sweep; a stalled statistics stream must not hang it. */
@@ -155,10 +158,41 @@ void XagaAf::trigger()
 	parkPos_ = lens_;	/* where to go back to if the sweep fails */
 	sweepFrames_ = 0;
 
-	setLens(kSweepFar);
-	hold_ = kSettle;
+	/*
+	 * The coarse-to-fine search is the default: six wide probes, a parabola
+	 * through the best three to jump at the estimated peak, then a short
+	 * fine pass - nine probes instead of sixteen.  XAGA_AF_FULL_SWEEP=1
+	 * selects the old calibrated 16-probe sweep, and XAGA_AF_FAST=1 stays
+	 * accepted as an explicit request for the new one.
+	 */
+	/*
+	 * Let the AE settle before scoring anything: the first probes run while
+	 * the gain is still ramping, and extra gain means extra noise, which the
+	 * sharpness meter reads as extra "detail".  Without this the first probe
+	 * (the far end) systematically outscores the real peak.
+	 */
+	warmup_ = getenv("XAGA_AF_WARMUP") ? atoi(getenv("XAGA_AF_WARMUP")) : 15;
 
-	LOG(XagaAf, Info) << "full sweep " << kSweepFar << ".." << kSweepNear;
+	fast_ = getenv("XAGA_AF_FULL_SWEEP") == nullptr;
+	phase_ = 0;
+	plan_.clear();
+	planIndex_ = 0;
+	probeResults_.clear();
+
+	if (fast_) {
+		for (int i = 0; i < kCoarseProbes; i++)
+			plan_.push_back(kSweepFar + i * (kSweepNear - kSweepFar) /
+						     (kCoarseProbes - 1));
+		setLens(plan_[0]);
+		hold_ = kSettle;
+		LOG(XagaAf, Info) << "coarse sweep " << kSweepFar << ".."
+				  << kSweepNear << " in " << kCoarseProbes
+				  << " steps";
+	} else {
+		setLens(kSweepFar);
+		hold_ = kSettle;
+		LOG(XagaAf, Info) << "full sweep " << kSweepFar << ".." << kSweepNear;
+	}
 }
 
 void XagaAf::cancel()
@@ -263,8 +297,165 @@ double XagaAf::measure(const uint8_t *stats, unsigned int len) const
 	return static_cast<double>(sumW) / static_cast<double>(sumSrc);
 }
 
+/*
+ * Refine plan: take the best coarse probe, fit a parabola through it and its
+ * two neighbours to estimate where the peak really is, then probe the
+ * estimate and one step to each side.  A one-sided bracket (the peak is at an
+ * end of the range) keeps the coarse position.
+ */
+void XagaAf::buildRefinePlan()
+{
+	plan_.clear();
+
+	if (probeResults_.empty())
+		return;
+
+	size_t best = 0;
+	for (size_t i = 1; i < probeResults_.size(); i++)
+		if (probeResults_[i].second > probeResults_[best].second)
+			best = i;
+
+	int est = probeResults_[best].first;
+
+	if (best == 0 && probeResults_.size() >= 2) {
+		/*
+		 * The peak is at (or beyond) the far end, so there is no left
+		 * neighbour to fit: the real maximum lies between this probe and
+		 * the next one, so aim at the middle of that gap.
+		 */
+		est = (probeResults_[0].first + probeResults_[1].first) / 2;
+	} else if (best + 1 == probeResults_.size() && best > 0) {
+		est = (probeResults_[best].first + probeResults_[best - 1].first) / 2;
+	} else if (best > 0 && best + 1 < probeResults_.size()) {
+		const double x0 = probeResults_[best - 1].first;
+		const double y0 = probeResults_[best - 1].second;
+		const double x1 = probeResults_[best].first;
+		const double y1 = probeResults_[best].second;
+		const double x2 = probeResults_[best + 1].first;
+		const double y2 = probeResults_[best + 1].second;
+		const double d = (x1 - x0) * (x1 - x2) * (x0 - x2);
+
+		if (d != 0.0) {
+			const double a = (x2 * (y1 - y0) + x1 * (y0 - y2) +
+					  x0 * (y2 - y1)) / d;
+
+			if (a > 0.0) {
+				const double b = (x2 * x2 * (y0 - y1) +
+						  x1 * x1 * (y2 - y0) +
+						  x0 * x0 * (y1 - y2)) / d;
+				const double vertex = -b / (2.0 * a);
+
+				if (vertex > kSweepFar && vertex < kSweepNear)
+					est = static_cast<int>(std::lround(vertex));
+			}
+		}
+	}
+
+	est = std::clamp(est, kSweepFar, kSweepNear);
+	plan_.push_back(est);
+	if (est - kFineStep >= kSweepFar)
+		plan_.push_back(est - kFineStep);
+	if (est + kFineStep <= kSweepNear)
+		plan_.push_back(est + kFineStep);
+}
+
+void XagaAf::finishFast()
+{
+	if (probeResults_.empty()) {
+		scanning_ = false;
+		state_ = Failed;
+		setLens(parkPos_);
+		return;
+	}
+
+	size_t best = 0;
+	for (size_t i = 1; i < probeResults_.size(); i++)
+		if (probeResults_[i].second > probeResults_[best].second)
+			best = i;
+
+	if (probeResults_[best].second < kMinUsableFv) {
+		/* Flat subject: no maximum, go back where we were. */
+		scanning_ = false;
+		state_ = Failed;
+		setLens(parkPos_);
+		LOG(XagaAf, Info) << "coarse sweep found no usable focus value (best "
+				  << probeResults_[best].second << "), lens back to "
+				  << parkPos_;
+		return;
+	}
+
+	/*
+	 * The last three probes bracket the estimate; a parabola through them
+	 * gives a sub-step position.  Fall back to the best probe when the fit
+	 * is not a maximum.
+	 */
+	int pos = probeResults_[best].first;
+
+	/*
+	 * Fit the neighbours that are adjacent in *position*, not in the order
+	 * the probes were taken: the refine plan appends [est, est-25, est+25],
+	 * so the last three results are not sorted and a fit through them can
+	 * point anywhere.
+	 */
+	std::vector<size_t> order(probeResults_.size());
+	for (size_t i = 0; i < order.size(); i++)
+		order[i] = i;
+	std::sort(order.begin(), order.end(), [this](size_t a, size_t b) {
+		return probeResults_[a].first < probeResults_[b].first;
+	});
+
+	size_t at = 0;
+	while (at < order.size() && order[at] != best)
+		at++;
+
+	if (at > 0 && at + 1 < order.size()) {
+		const size_t lo = order[at - 1];
+		const size_t hi = order[at + 1];
+		const double x0 = probeResults_[lo].first;
+		const double y0 = probeResults_[lo].second;
+		const double x1 = probeResults_[best].first;
+		const double y1 = probeResults_[best].second;
+		const double x2 = probeResults_[hi].first;
+		const double y2 = probeResults_[hi].second;
+		const double d = (x1 - x0) * (x1 - x2) * (x0 - x2);
+
+		if (d != 0.0) {
+			const double a = (x2 * (y1 - y0) + x1 * (y0 - y2) +
+					  x0 * (y2 - y1)) / d;
+
+			if (a > 0.0) {
+				const double b = (x2 * x2 * (y0 - y1) +
+						  x1 * x1 * (y2 - y0) +
+						  x0 * x0 * (y1 - y2)) / d;
+				const double vertex = -b / (2.0 * a);
+
+				if (vertex >= kSweepFar && vertex <= kSweepNear)
+					pos = static_cast<int>(std::lround(vertex));
+			}
+		}
+	}
+
+	best_ = static_cast<int>(best);
+	bestFv_ = probeResults_[best].second;
+	cafRef_ = bestFv_;
+	caf_ = false;
+	cafReversals_ = 0;
+	cafCool_ = 0;
+	scanning_ = false;
+	state_ = Focused;
+	setLens(pos);
+
+	LOG(XagaAf, Info) << "coarse sweep done: " << probeResults_.size()
+			  << " probes, fv " << bestFv_ << " lens " << lens_;
+}
+
 void XagaAf::finish()
 {
+	if (fast_) {
+		finishFast();
+		return;
+	}
+
 	int best = -1;
 
 	for (int i = 0; i < kProbes; i++)
@@ -353,8 +544,39 @@ void XagaAf::tick(double fv)
 			return;
 		}
 
+		if (warmup_ > 0) {
+			warmup_--;
+			return;
+		}
+
 		if (hold_ > 0) {
 			hold_--;
+			return;
+		}
+
+		if (fast_) {
+			probeResults_.emplace_back(lens_, fv > 0.0 ? fv : 0.0);
+			LOG(XagaAf, Debug) << "probe " << probeResults_.size() - 1
+					   << " lens " << lens_ << " fv " << fv;
+
+			if (++planIndex_ < plan_.size()) {
+				setLens(plan_[planIndex_]);
+				hold_ = kSettle;
+				return;
+			}
+
+			if (phase_ == 0) {
+				buildRefinePlan();
+				phase_ = 1;
+				planIndex_ = 0;
+				if (!plan_.empty()) {
+					setLens(plan_[0]);
+					hold_ = kSettle;
+					return;
+				}
+			}
+
+			finish();
 			return;
 		}
 

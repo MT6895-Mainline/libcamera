@@ -2059,6 +2059,14 @@ void PipelineHandlerXaga::captureBufferReady(FrameBuffer *buffer)
 	 * client (the bring-up panel) can plot the focus curve directly instead
 	 * of scraping debug logs.
 	 */
+	/*
+	 * XAGA_AF_LOG_FV: one line per frame with the software sharpness and the
+	 * lens position, for measuring the focus curve offline.
+	 */
+	if (getenv("XAGA_AF_LOG_FV"))
+		LOG(Xaga, Info) << "af fv " << data->a3a_.swSharpness()
+				<< " lens " << data->af_.lensPosition();
+
 	request->_d()->metadata().set(controls::FocusFoM,
 				      static_cast<int32_t>(data->a3a_.swSharpness() * 10000.0));
 
