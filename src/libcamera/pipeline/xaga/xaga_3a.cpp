@@ -38,6 +38,31 @@ void Xaga3A::configure(unsigned int width, unsigned int height, unsigned int fps
 	height_ = height;
 	fps_ = fps ? fps : 30;
 
+	/*
+	 * Default metering window: the centre of the frame (half the linear
+	 * size, i.e. a quarter of the pixels).  Scanning the whole frame costs
+	 * four times the CPU and lets corner texture and the border dominate
+	 * the focus figure; a client that wants something else says so with
+	 * AfWindows/AfMetering.  XAGA_AF_WINDOW_PCT changes the fraction.
+	 */
+	{
+		const char *pct = getenv("XAGA_AF_WINDOW_PCT");
+		double fraction = pct && *pct ? atof(pct) / 100.0 : 0.5;
+
+		fraction = std::clamp(fraction, 0.05, 1.0);
+
+		unsigned int w = std::max(64u, static_cast<unsigned int>(width_ * fraction));
+		unsigned int h = std::max(64u, static_cast<unsigned int>(height_ * fraction));
+
+		w = std::min(w, width_);
+		h = std::min(h, height_);
+
+		afX_ = (width_ - w) / 2;
+		afY_ = (height_ - h) / 2;
+		afW_ = w;
+		afH_ = h;
+	}
+
 	const char *target = getenv("XAGA_AE_TARGET");
 
 	target_ = target && *target ? atof(target) : kTargetDefault;
