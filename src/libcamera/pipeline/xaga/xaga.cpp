@@ -3091,6 +3091,24 @@ bool XagaCameraData::pdRefStuckTick(int clamp)
 	if (!pdRefEn_)
 		return false;
 
+	/*
+	 * Off by default: the disparity is an absolute distance here, so a
+	 * defocused frame is the subject being out of the lens range, not a
+	 * reason to throw the lens across the whole travel.  In the field this
+	 * fired on ordinary subjects closer than the lens can focus, where PD
+	 * is right and a contrast sweep can only make the picture worse for
+	 * as long as the sweep runs.  XAGA_AF_PD_SWEEP=1 re-enables it for the
+	 * pathological case it was written for (a blind loop - r under the
+	 * gate - pinned against a limit and unable to act; the field freeze at
+	 * 821 had r 0.33).
+	 */
+	{
+		static const bool sweepEn = getenv("XAGA_AF_PD_SWEEP");
+
+		if (!sweepEn)
+			return false;
+	}
+
 	if (clamp)
 		pdRefLastClamp_ = clamp;
 	if (++pdRefStuckN_ < pdRefStuck_)
