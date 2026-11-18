@@ -537,6 +537,8 @@ public:
 				pdAfMinN_ = strtoul(v, nullptr, 0);
 			if (const char *v = getenv("XAGA_AF_PD_AVG"))
 				pdAfAvg_ = std::max(1, atoi(v));
+			if (const char *v = getenv("XAGA_AF_PD_MEAS"))
+				pdMeasEvery_ = std::max(1, atoi(v));
 			if (const char *v = getenv("XAGA_AF_PD_WIN"))
 				pdAfWinPct_ = std::clamp(atoi(v), 5, 100);
 		}
@@ -570,7 +572,8 @@ public:
 	void stopPd();
 	void handlePdBuffer(FrameBuffer *buffer);
 	bool completePdPair(Request *request, bool useLast);
-	void unpackPd(const uint8_t *src, unsigned int height, uint8_t *l, uint8_t *r);
+	void unpackPd(const uint8_t *src, unsigned int height, uint8_t *l,
+		      uint8_t *r);
 	void *mapPdStream(FrameBuffer *buffer);
 	Size pdStreamSize() const;
 	/* One PD disparity measurement over a sensor-coordinate rectangle. */
@@ -663,6 +666,9 @@ public:
 	uint64_t pdWorkSum_ = 0;	/* ns from entry to re-queue */
 	uint64_t pdTickSum_ = 0;	/* ns inside pdAfTick() */
 	unsigned int pdNoReq_ = 0;	/* frames with no request pending */
+	uint64_t pdUnpackNs_ = 0;	/* cost split of the per-frame work */
+	uint64_t pdPhaseNs_ = 0;
+	uint64_t pdLsqSkip_ = 0;
 	/*
 	 * Buffers of our own pool that the driver still owns.  The CAMSV
 	 * channel silently drops a frame when it has no buffer to write, so
@@ -805,6 +811,7 @@ public:
 	bool pdDumped_ = false;
 	bool pdRawDumped_ = false;
 	bool pdActive_ = false;
+	unsigned int pdMeasEvery_ = 2;	/* measure one PD frame in n */
 	bool pdStreaming_ = false;
 
 	Stream stream_;
@@ -1913,10 +1920,6 @@ V4L2Request *XagaCameraData::acquireRequest()
 	slotOf_[request] = availableSlots_.front();
 	availableSlots_.pop();
 
-	LOG(Xaga, Debug) << "media request acquire " << request << " slot "
-			 << slotOf_[request] << " pool " << availableRequests_.size()
-			 << "/" << availableSlots_.size();
-
 	return request;
 }
 
@@ -1931,9 +1934,6 @@ void XagaCameraData::releaseRequest(V4L2Request *request)
 
 	request->reinit();
 	availableRequests_.push(request);
-
-	LOG(Xaga, Debug) << "media request release " << request << " pool "
-			 << availableRequests_.size() << "/" << availableSlots_.size();
 }
 
 unsigned int XagaCameraData::slotOf(V4L2Request *request) const
@@ -2252,8 +2252,24 @@ void XagaCameraData::handlePdBuffer(FrameBuffer *buffer)
 		pdLastR_.resize(kPdWidth * pdHeight_);
 	}
 
-	unpackPd(static_cast<const uint8_t *>(pdBufs_[index].va), pdHeight_,
-		 pdLastL_.data(), pdLastR_.data());
+	/*
+	 * The loop ticks on every frame (its settle/confirm counts are in
+	 * frames), but only needs a fresh measurement at a fraction of that
+	 * rate: XAGA_AF_PD_MEAS=n measures one frame in n.  Every measurement
+	 * costs a large part of a frame's budget, and frame delivery needs it.
+	 */
+	const bool meas = !pdMeasEvery_ || !(pdFrames_ % pdMeasEvery_);
+
+	if (meas) {
+		struct timespec a = {}, b = {};
+
+		clock_gettime(CLOCK_MONOTONIC, &a);
+		unpackPd(static_cast<const uint8_t *>(pdBufs_[index].va),
+			 pdHeight_, pdLastL_.data(), pdLastR_.data());
+		clock_gettime(CLOCK_MONOTONIC, &b);
+		pdUnpackNs_ += (b.tv_sec - a.tv_sec) * 1000000000LL +
+			       (b.tv_nsec - a.tv_nsec);
+	}
 	pdLastSeq_ = buffer->metadata().sequence;
 
 	/*
@@ -2318,11 +2334,15 @@ void XagaCameraData::handlePdBuffer(FrameBuffer *buffer)
 		}
 	}
 
-	updatePdPhase();
 	{
-		struct timespec t1 = {}, t2 = {};
+		struct timespec t0 = {}, t1 = {}, t2 = {};
 
+		clock_gettime(CLOCK_MONOTONIC, &t0);
+		if (meas)
+			updatePdPhase();
 		clock_gettime(CLOCK_MONOTONIC, &t1);
+		pdPhaseNs_ += (t1.tv_sec - t0.tv_sec) * 1000000000LL +
+			      (t1.tv_nsec - t0.tv_nsec);
 		pdAfTick();
 		clock_gettime(CLOCK_MONOTONIC, &t2);
 		pdTickSum_ += (t2.tv_sec - t1.tv_sec) * 1000000000LL +
@@ -2331,7 +2351,7 @@ void XagaCameraData::handlePdBuffer(FrameBuffer *buffer)
 	if (pdLogEvery_ && !(pdFrames_ % pdLogEvery_)) {
 		char line[224];
 
-		if (pdSlope_ != 0.0 && pdWin_.n) {
+		if (pdSlope_ != 0.0 && pdWin_.n && pdPhaseN_) {
 			/*
 			 * The focus signal: disparity to DAC.  The sign of the
 			 * slope carries the direction (far vs close), the
@@ -2369,7 +2389,7 @@ void XagaCameraData::handlePdBuffer(FrameBuffer *buffer)
 				 pdRoiBox_[0], pdRoiBox_[1], pdRoiBox_[2], pdRoiBox_[3],
 				 pdRoi_.pdMin, pdRoi_.pdMax, af_.lensPosition(),
 				 pdLastSeq_);
-			LOG(Xaga, Info) << line;
+			LOG(Xaga, Debug) << line;
 		}
 	}
 	pdFrames_++;
@@ -2379,7 +2399,7 @@ void XagaCameraData::handlePdBuffer(FrameBuffer *buffer)
 
 		completePdPair(request, false);
 	} else {
-		LOG(Xaga, Debug) << "PDAF frame without a pending request";
+		/* The normal single-stream case: nobody asked for L/R. */
 		pdNoReq_++;
 	}
 
@@ -2453,6 +2473,10 @@ void XagaCameraData::handlePdBuffer(FrameBuffer *buffer)
 					<< " ms [" << pdStampMin_ / 1e6 << ","
 					<< pdStampMax_ / 1e6 << "] work "
 					<< pdWorkSum_ / (double)pdStampN_ / 1e6
+					<< " ms unpack "
+					<< pdUnpackNs_ / (double)pdStampN_ / 1e6
+					<< " phase "
+					<< pdPhaseNs_ / (double)pdStampN_ / 1e6
 					<< " ms af "
 					<< pdTickSum_ / (double)pdStampN_ / 1e6
 					<< " ms no-req " << pdNoReq_
@@ -2466,6 +2490,8 @@ void XagaCameraData::handlePdBuffer(FrameBuffer *buffer)
 			pdStampN_ = 0;
 			pdWorkSum_ = 0;
 			pdTickSum_ = 0;
+			pdUnpackNs_ = 0;
+			pdPhaseNs_ = 0;
 			pdNoReq_ = 0;
 		}
 	}
@@ -3053,23 +3079,38 @@ bool XagaCameraData::pdRefStuckTick(int clamp)
 
 void XagaCameraData::updatePdPhase()
 {
-	PdEstimate all = estimatePd(0, 0, sensorSize_.width, sensorSize_.height, 2);
-	pdPhase_ = all.disparity;
-	pdPhaseCorr_ = all.corr;
-	pdSharp_ = all.sharp;
-	pdPhaseN_ = all.n;
-
-	if (afSensorW_ && afSensorH_)
-		pdWin_ = estimatePd(afSensorX_, afSensorY_,
-				    afSensorX_ + afSensorW_,
-				    afSensorY_ + afSensorH_, 1);
-	else
-		pdWin_ = all;
+	static const bool lsqTrace = getenv("XAGA_PD_LSQ_TRACE");
 
 	/*
-	 * XAGA_AF_PD_REF=1: run the per-ROI NCC estimator as well, so both
-	 * numbers come from the same frame and the A/B is a fair comparison.
+	 * The LSQ estimator only feeds the A/B trace; the loop reads the
+	 * per-ROI NCC estimate.  Its two scans (the whole plane, then the
+	 * centre window) are a third of the per-frame budget, so they run only
+	 * when the A/B is asked for: XAGA_PD_LSQ_TRACE=1.
 	 */
+	if (!pdRefEn_ || lsqTrace) {
+		PdEstimate all = estimatePd(0, 0, sensorSize_.width,
+					    sensorSize_.height, 2);
+
+		pdPhase_ = all.disparity;
+		pdPhaseCorr_ = all.corr;
+		pdSharp_ = all.sharp;
+		pdPhaseN_ = all.n;
+
+		if (afSensorW_ && afSensorH_)
+			pdWin_ = estimatePd(afSensorX_, afSensorY_,
+					    afSensorX_ + afSensorW_,
+					    afSensorY_ + afSensorH_, 1);
+		else
+			pdWin_ = all;
+	} else {
+		pdPhase_ = 0.0;
+		pdPhaseCorr_ = 0.0;
+		pdSharp_ = 0.0;
+		pdPhaseN_ = 0;
+		pdWin_ = PdEstimate();
+		pdLsqSkip_++;
+	}
+
 	if (pdRefEn_)
 		pdRoi_ = estimatePdRef();
 }
