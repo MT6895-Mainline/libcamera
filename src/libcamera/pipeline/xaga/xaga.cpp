@@ -517,6 +517,14 @@ public:
 			}
 			if (const char *v = getenv("XAGA_AF_PD_STEP"))
 				pdJumpStep_ = strtoul(v, nullptr, 0);
+			if (const char *v = getenv("XAGA_AF_PD_SLEW")) {
+				pdSlewStep_ = strtoul(v, nullptr, 0);
+				pdSlew_ = pdSlewStep_ > 0;
+				if (pdSlew_)
+					pdJumpStep_ = pdSlewStep_;
+			}
+			if (const char *v = getenv("XAGA_AF_PD_SLEW_GAIN"))
+				pdSlewGain_ = std::clamp(atoi(v), 5, 200);
 			if (getenv("XAGA_AF_FIXED") || getenv("XAGA_AF_RAMP"))
 				pdAf_ = false;
 			if (const char *v = getenv("XAGA_AF_PD_LO"))
@@ -539,6 +547,12 @@ public:
 				pdAfAvg_ = std::max(1, atoi(v));
 			if (const char *v = getenv("XAGA_AF_PD_MEAS"))
 				pdMeasEvery_ = std::max(1, atoi(v));
+			if (const char *v = getenv("XAGA_AF_PD_SETTLE_MS"))
+				pdSettleMs_ = std::max(0.0, atof(v));
+			if (const char *v = getenv("XAGA_AF_PD_AVG_MS"))
+				pdAvgMs_ = std::max(0.0, atof(v));
+			if (const char *v = getenv("XAGA_AF_PD_DWELL_MS"))
+				pdDwellMs_ = std::max(0.0, atof(v));
 			if (const char *v = getenv("XAGA_AF_PD_WIN"))
 				pdAfWinPct_ = std::clamp(atoi(v), 5, 100);
 		}
@@ -784,6 +798,23 @@ public:
 	bool pdJumpRefFixed_ = false;	/* XAGA_AF_PD_REFVAL given */
 	double pdJumpRefVal_ = 0.0;
 	unsigned int pdJumpStep_ = 0;	/* max |jump| in DAC, 0 = off */
+	unsigned int pdSlewStep_ = 0;	/* vendor-like slew cap, DAC/frame */
+	/*
+	 * XAGA_AF_PD_SLEW=<dac>: vendor-like continuous correction instead of
+	 * jump-settle-confirm.  Every averaged decision moves the lens by the
+	 * PD target, clamped to <dac>, with no settle hold, no sign
+	 * confirmation and no jump limit - but the deadband and the
+	 * correlation gate stay, which is what REF_ALWAYS lacks: it hammers
+	 * +-25 DAC forever at idle because 25 DAC is exactly the frame-to-
+	 * frame L/R alternation of the measurement.
+	 */
+	bool pdSlew_ = false;
+	/*
+	 * Slew gain, percent.  Full correction (100) with a 2-frame averaging
+	 * lag is a unity-gain loop and oscillates where a move ends; 50 damps
+	 * it while still converging in a few frames.  XAGA_AF_PD_SLEW_GAIN.
+	 */
+	unsigned int pdSlewGain_ = 50;
 	/*
 	 * XAGA_AF_PD_DRY=1: compute every PD measurement and log what the
 	 * loop *would* do, but never move the lens.  The contrast engine is
@@ -812,6 +843,30 @@ public:
 	bool pdRawDumped_ = false;
 	bool pdActive_ = false;
 	unsigned int pdMeasEvery_ = 2;	/* measure one PD frame in n */
+	/*
+	 * The jump loop is timed in milliseconds, not in frames.  A session
+	 * that delivers 36 fps instead of 60 used to take 15/36 s per jump
+	 * instead of 15/60 s, so the same tuning gave a visibly slower AF;
+	 * these convert the design values (settle 50 ms, decision 66 ms,
+	 * dwell 200 ms - the 60 fps frame counts 3/4/3x66) into frames using
+	 * the period actually measured on the pipe.
+	 */
+	int64_t pdPeriodNs_ = 0;	/* smoothed PD frame period */
+	/*
+	 * The three times a jump costs, all in milliseconds so they mean the
+	 * same at 30 and at 60 fps.  The vendor's loop has none of them: it
+	 * slews the lens by at most ~25 DAC towards the PD target on every
+	 * frame, which is far more aggressive than a jump-settle-confirm loop
+	 * can be.  Defaults are the 60 fps frame counts the loop was tuned
+	 * with (3 / 4 / 3 decisions).
+	 */
+	double pdSettleMs_ = 50.0;	/* VCM settle after a jump */
+	double pdAvgMs_ = 66.0;		/* averaging window per decision */
+	double pdDwellMs_ = 200.0;	/* how long the error must persist */
+	unsigned int pdSettleFrames() const;
+	unsigned int pdAvgFrames() const;
+	unsigned int pdConfirmFrames() const;
+	unsigned int pdFramesForMs(double ms) const;
 	bool pdStreaming_ = false;
 
 	Stream stream_;
@@ -2430,6 +2485,9 @@ void XagaCameraData::handlePdBuffer(FrameBuffer *buffer)
 		if (pdStampPrev_ && stamp > pdStampPrev_) {
 			const int64_t dt = stamp - pdStampPrev_;
 
+			pdPeriodNs_ = pdPeriodNs_ ? (pdPeriodNs_ * 15 + dt) / 16
+						  : dt;
+
 
 			pdStampSum_ += dt;
 			pdStampN_++;
@@ -3143,6 +3201,45 @@ void XagaCameraData::pdApplyLens(int dac, const char *what)
  * starts from the EEPROM prior (~250 DAC/px) and is refined from the result
  * of every jump, so the second step already lands close.
  */
+/* Frames needed to cover `ms` at the period this pipe actually delivers. */
+unsigned int XagaCameraData::pdFramesForMs(double ms) const
+{
+	if (!pdPeriodNs_)
+		return 1;
+
+	const double frames = ms * 1e6 / (double)pdPeriodNs_;
+
+	return std::clamp(static_cast<unsigned int>(std::lround(frames)), 1u,
+			  60u);
+}
+
+unsigned int XagaCameraData::pdSettleFrames() const
+{
+	return pdFramesForMs(pdSettleMs_);	/* 3 frames at 60 fps */
+}
+
+unsigned int XagaCameraData::pdAvgFrames() const
+{
+	/* Never below 2: the two sub-apertures alternate frame to frame. */
+	return std::max(2u, pdFramesForMs(pdAvgMs_));	/* 4 at 60 fps */
+}
+
+/*
+ * pdJumpBad_ counts averaged *decisions*, not frames, so this is the number of
+ * consecutive out-of-band decisions that make up the 200 ms dwell (3 at
+ * 60 fps, 2 at 30 fps).
+ */
+unsigned int XagaCameraData::pdConfirmFrames() const
+{
+	if (!pdPeriodNs_)
+		return 3;
+
+	const double decisionMs = pdAvgFrames() * (double)pdPeriodNs_ / 1e6;
+
+	return std::clamp(static_cast<unsigned int>(
+			  std::lround(pdDwellMs_ / decisionMs)), 1u, 20u);
+}
+
 void XagaCameraData::pdJumpTick()
 {
 	/*
@@ -3300,7 +3397,7 @@ void XagaCameraData::pdJumpTick()
 	 */
 	pdAfSum_ += disp;
 	if (++pdAfAvgCount_ < (pdRefAlways_ || pdJumpRaw_ ? 1u :
-			       pdJumpAggr_ ? pdJumpAggrAvg_ : pdAfAvg_))
+			       pdJumpAggr_ ? pdJumpAggrAvg_ : pdAvgFrames()))
 		return;
 
 	double avg = pdAfSum_ / pdAfAvgCount_;
@@ -3376,7 +3473,7 @@ void XagaCameraData::pdJumpTick()
 	}
 
 	/* In focus: the reference stays put, nothing to do. */
-	if (!pdRefAlways_ && !pdJumpAggr_ && !pdJumpRaw_ &&
+	if ((pdSlew_ || (!pdRefAlways_ && !pdJumpAggr_ && !pdJumpRaw_)) &&
 	    std::fabs(err) < pdJumpTrig_) {
 		if (pdJumpBad_) {
 			pdJumpBad_ = 0;
@@ -3402,7 +3499,7 @@ void XagaCameraData::pdJumpTick()
 	 * consecutive averaged frames before moving, and never leave the
 	 * calibrated AF range.
 	 */
-	if (pdJumpAggr_ || pdJumpRaw_ || pdRefAlways_) {
+	if (pdJumpAggr_ || pdJumpRaw_ || pdRefAlways_ || pdSlew_) {
 		/* jump every frame, no sign confirmation */
 	} else {
 		if (err * pdJumpSign_ < 0.0) {
@@ -3411,12 +3508,12 @@ void XagaCameraData::pdJumpTick()
 			return;
 		}
 		pdJumpSign_ = err;
-		if (++pdJumpBad_ < 3)
+		if (++pdJumpBad_ < pdConfirmFrames())
 			return;
 		pdJumpBad_ = 0;
 	}
 
-	if (!pdRefAlways_ && !pdJumpAggr_ && !pdJumpRaw_ &&
+	if (!pdRefAlways_ && !pdJumpAggr_ && !pdJumpRaw_ && !pdSlew_ &&
 	    pdJumpCount_ >= pdJumpMax_) {
 		LOG(Xaga, Info) << "XAGA-AF-PD jump limit reached (err " << err
 				<< "), leaving lens at " << af_.lensPosition();
@@ -3430,8 +3527,13 @@ void XagaCameraData::pdJumpTick()
 	 * per-module constant, so it is either latched, like the LSQ path, or
 	 * pinned with XAGA_AF_PD_REFVAL).  K is the EEPROM slope constant.
 	 */
+	double loopGain = gain;
+
+	if (pdSlew_)
+		loopGain = gain * pdSlewGain_ / 100.0;
+
 	const int wanted = af_.lensPosition() -
-			   static_cast<int>(std::lround(gain * err));
+			   static_cast<int>(std::lround(loopGain * err));
 	int dac = pdJumpRaw_ ? std::clamp(wanted, 0, 1023)
 			     : std::clamp(wanted, pdAfLo_, pdAfHi_);
 	const int clamp = dac > wanted ? -1 : dac < wanted ? 1 : 0;
@@ -3470,8 +3572,8 @@ void XagaCameraData::pdJumpTick()
 	pdJumpErr_ = err;
 	pdJumpIters_ = ++pdJumpCount_;
 	pdApplyLens(dac, "jump");
-	pdJumpHold_ = (pdRefAlways_ || pdJumpRaw_) ? 0
-		    : pdJumpAggr_ ? pdJumpAggrHold_ : pdAfSettle_;
+	pdJumpHold_ = (pdRefAlways_ || pdJumpRaw_ || pdSlew_) ? 0
+		    : pdJumpAggr_ ? pdJumpAggrHold_ : pdSettleFrames();
 	LOG(Xaga, Info) << "XAGA-AF-PD jump " << pdJumpIters_ << ": disp "
 			<< avg << " ref " << pdJumpRef_ << " err "
 			<< err << " -> lens " << dac
