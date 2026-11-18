@@ -443,6 +443,17 @@ public:
 			pdAf_ = true;
 			pdJump_ = true;
 			pdRefEn_ = true;
+			/*
+			 * Vendor-like continuous correction is the default: the
+			 * jump-settle-confirm loop tops out near 2 jumps/s on a
+			 * moving subject, the slew tracks at the frame rate and
+			 * still holds still in focus (deadband + confidence
+			 * gate).  XAGA_AF_PD_SLEW=0 brings the jump loop back,
+			 * =<dac> changes the per-frame cap.
+			 */
+			pdSlew_ = true;
+			pdSlewStep_ = 25;
+			pdJumpStep_ = 25;
 		}
 
 		if (const char *e = getenv("XAGA_AF_PD")) {
@@ -520,8 +531,7 @@ public:
 			if (const char *v = getenv("XAGA_AF_PD_SLEW")) {
 				pdSlewStep_ = strtoul(v, nullptr, 0);
 				pdSlew_ = pdSlewStep_ > 0;
-				if (pdSlew_)
-					pdJumpStep_ = pdSlewStep_;
+				pdJumpStep_ = pdSlew_ ? pdSlewStep_ : 0;
 			}
 			if (const char *v = getenv("XAGA_AF_PD_SLEW_GAIN"))
 				pdSlewGain_ = std::clamp(atoi(v), 5, 200);
