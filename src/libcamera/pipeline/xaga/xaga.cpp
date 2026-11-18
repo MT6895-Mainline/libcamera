@@ -56,7 +56,6 @@
 #include <fcntl.h>
 #include <map>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <queue>
 #include <set>
@@ -678,8 +677,6 @@ public:
 	int64_t mainDtMin_ = 0;
 	int64_t mainDtMax_ = 0;
 	unsigned int mainDtN_ = 0;
-	/* Serialises the buffer path against a PD node cycle from the joiner. */
-	std::mutex pdMutex_;
 	double pdPhase_ = 0.0;
 	double pdPhaseCorr_ = 0.0;
 	double pdSharp_ = 0.0;
@@ -2071,7 +2068,6 @@ int XagaCameraData::configurePd(StreamConfiguration &main)
  */
 int XagaCameraData::preparePd()
 {
-	std::lock_guard<std::mutex> lock(pdMutex_);
 
 	/*
 	 * pdSize_ is exactly 24 (frame metadata prefix) + stride * height.  The
@@ -2106,7 +2102,6 @@ int XagaCameraData::preparePd()
 
 int XagaCameraData::startPd()
 {
-	std::lock_guard<std::mutex> lock(pdMutex_);
 	int ret = pdVideo_->streamOn();
 
 	if (ret) {
@@ -2151,16 +2146,23 @@ void XagaCameraData::mainRateTick(int64_t stampNs)
 	mainDtN_ = 0;
 }
 
+/*
+ * Callbacks of this pipe run on the same thread as the stop (libcamera
+ * dispatches stream stop through the camera's thread), and streamOff() hands
+ * any buffer that is still queued to the buffer-ready handler synchronously.
+ * So the streaming flag has to be cleared first - the handler must not run the
+ * AF tick against a pipe that is being torn down - and nothing here may hold a
+ * lock the handler takes: doing that deadlocked stopDevice() on pdMutex_ and
+ * left the application hung in Camera::stop().
+ */
 void XagaCameraData::stopPd()
 {
-	std::lock_guard<std::mutex> lock(pdMutex_);
-
 	if (!pdVideo_)
 		return;
 
 	if (pdStreaming_) {
-		pdVideo_->streamOff();
 		pdStreaming_ = false;
+		pdVideo_->streamOff();
 	}
 
 	pdVideo_->releaseBuffers();
@@ -2215,8 +2217,14 @@ void *XagaCameraData::mapPdStream(FrameBuffer *buffer)
  */
 void XagaCameraData::handlePdBuffer(FrameBuffer *buffer)
 {
-	std::lock_guard<std::mutex> lock(pdMutex_);
 	struct timespec tsEntry = {};
+
+	/*
+	 * A buffer can still arrive while the pipe is being stopped (streamOff
+	 * drains the queued ones); there is nothing to measure then.
+	 */
+	if (!pdStreaming_)
+		return;
 
 	clock_gettime(CLOCK_MONOTONIC, &tsEntry);
 
