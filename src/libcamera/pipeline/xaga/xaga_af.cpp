@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
@@ -59,6 +60,13 @@ void XagaAf::configure(unsigned int width, unsigned int height, bool hasAf)
 	height_ = height;
 	hasAf_ = hasAf;
 	/*
+	 * Scan mode (XAGA_AF_PD=1) owns the lens completely; jump mode (=2 or
+	 * "jump") lets this engine acquire the first lock and then hands the
+	 * lens to the PD loop, so it must keep working.
+	 */
+	const char *pd = getenv("XAGA_AF_PD");
+	pdOnly_ = pd && atoi(pd) == 1;
+	/*
 	 * Continuous is the default: applications that do not implement AF at
 	 * all (plasma-camera) still get a camera that keeps itself focused,
 	 * and one that follows a new metering block when the user clicks.
@@ -79,9 +87,49 @@ void XagaAf::start()
 		return;
 	}
 
-	/* Park at the driver default, then focus the stream by itself. */
-	setLens(512);
-	if (mode_ == 2) {
+	/*
+	 * Park at the driver default, then focus the stream by itself.
+	 * XAGA_AF_FIXED=<0..1023> pins the lens (manual mode, no sweep): the
+	 * PDAF calibration sweeps use one capture per lens position.
+	 */
+	const char *fixed = getenv("XAGA_AF_FIXED");
+	const char *ramp = getenv("XAGA_AF_RAMP");
+	int rampStart = 0, rampStep = 0, rampEvery = 0;
+
+	if (ramp && sscanf(ramp, "%d:%d:%d", &rampStart, &rampStep,
+			   &rampEvery) == 3 && rampEvery > 0) {
+		rampActive_ = true;
+		rampPos_ = rampStart;
+		rampStep_ = rampStep;
+		rampEvery_ = rampEvery;
+		mode_ = 0;
+		setLens(rampPos_);
+		LOG(XagaAf, Info) << "AF ramp from lens " << lens_ << " step "
+				  << rampStep_ << " every " << rampEvery_
+				  << " frames (XAGA_AF_RAMP)";
+	} else if (fixed) {
+		mode_ = 0;
+		setLens(atoi(fixed));
+		LOG(XagaAf, Info) << "AF pinned at lens " << lens_
+				  << " (XAGA_AF_FIXED)";
+	} else {
+		setLens(512);
+	}
+	if (pdOnly_) {
+		mode_ = 0;
+		LOG(XagaAf, Info) << "PD-only AF (XAGA_AF_PD): contrast engine idle,"
+				     " lens left at " << lens_;
+	} else if (pdRef_) {
+		/*
+		 * The PD loop drives the lens from an absolute reference, so a
+		 * contrast acquisition would only move the subject away from
+		 * under it.  It can still be asked for one explicit recovery
+		 * sweep later, see XagaCameraData::pdRefStuckTick().
+		 */
+		mode_ = 0;
+		LOG(XagaAf, Info) << "PD-REF: contrast engine idle, lens left at "
+				  << lens_;
+	} else if (mode_ == 2) {
 		trigger();
 		LOG(XagaAf, Info) << "continuous AF: initial scan from the stream start";
 	}
@@ -116,6 +164,10 @@ void XagaAf::setMode(int mode)
 {
 	int prev = mode_;
 
+	/* PD-only AF: the application cannot hand the lens back to contrast. */
+	if ((pdOnly_ || pdRef_) && mode != 0)
+		return;
+
 	if (mode != prev)
 		LOG(XagaAf, Info) << "af mode " << prev << " -> " << mode
 				  << " (0 manual, 1 auto, 2 continuous)";
@@ -128,6 +180,30 @@ void XagaAf::setMode(int mode)
 	 */
 	if (mode_ == 2 && prev != 2 && !scanning_)
 		trigger();
+}
+
+void XagaAf::setPdRef(bool on)
+{
+	if (pdRef_ == on)
+		return;
+
+	pdRef_ = on;
+	if (!on)
+		return;
+
+	/*
+	 * Called before start() in the normal flow (configure() sets it from
+	 * the XAGA_AF_PD_REF env); if a scan is already running, cancel it so
+	 * the lens is not left mid-sweep.
+	 */
+	if (scanning_) {
+		cancel();
+		scanning_ = false;
+		state_ = Idle;
+	}
+	mode_ = 0;
+	LOG(XagaAf, Info) << "PD-REF: contrast engine idle, lens left at "
+			  << lens_;
 }
 
 void XagaAf::trigger()
@@ -511,6 +587,18 @@ void XagaAf::processSw(double fv)
 
 void XagaAf::tick(double fv)
 {
+	if (rampActive_) {
+		if (!(rampCount_++ % rampEvery_)) {
+			setLens(rampPos_);
+			LOG(XagaAf, Info) << "XAGA-AF-RAMP lens " << lens_
+					  << " n " << rampCount_ - 1;
+			rampPos_ = std::clamp(rampPos_ + rampStep_, kLensMin,
+					      kLensMax);
+		}
+		return;
+	}
+
+
 	/*
 	 * A click (a new AfWindows from the application) only moves the
 	 * metering block; the engine re-runs its scan on the new block, so an

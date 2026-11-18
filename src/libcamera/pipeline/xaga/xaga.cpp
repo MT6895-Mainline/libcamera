@@ -46,15 +46,24 @@
  */
 
 #include <algorithm>
+#include <atomic>
 #include <array>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
 #include <fcntl.h>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <queue>
 #include <set>
 #include <string>
+#include <thread>
 #include <ctime>
+#include <sched.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -167,6 +176,66 @@ constexpr unsigned int kSlotCount = kBufferCount + kRequestSlack;
 constexpr unsigned int kStatsNodes = 3;
 constexpr unsigned int kSensorModeWidth = 4640;
 constexpr unsigned int kSensorModeHeight = 3472;
+
+/* PDAF: 580 PD pixels per line (290 pairs), packed RAW10 on SENINF pad 6. */
+constexpr unsigned int kPdSeninfPad = 6;
+/*
+ * The PD pipe is not a standalone CAMSV ctx: it is an output pad pair of the
+ * raw subdev (media pads raw-0:17/18, "sv-imgo-1/2"), i.e. a pipe of the raw
+ * ctx itself.  That is what the vendor HAL streams, and it is why the vendor
+ * gets PDAF for free: the pipe completes inside the same media request as the
+ * raw frame (pipes 0x80001 = raw pipe 0 + sv pipe 19) instead of competing
+ * with it as a second ctx.
+ */
+constexpr unsigned int kPdSvPad = 17;
+constexpr unsigned int kPdSvPad2 = 18;
+constexpr unsigned int kPdWidth = 580;
+constexpr unsigned int kPdBusCode = 0x3007;	/* MEDIA_BUS_FMT_SBGGR10_1X10 */
+/*
+ * One CAMSV buffer per in-flight capture request: the PD pipe is drained in
+ * lock-step with the raw requests, so its ring must be at least as deep or it
+ * runs dry and the session deadlocks (the driver allows up to 16).
+ */
+/* One PD buffer per media-request slot: each request carries its own, exactly
+ * like the meta/stats internal buffers. */
+constexpr unsigned int kPdBuffers = kSlotCount;
+
+/*
+ * Per-ROI PD estimator (XAGA_AF_PD_REF), ported from the offline reference
+ * isp/af-analysis/pd_ref.py and fitted to the vendor golden dataset: the
+ * correlation peak position in 2-px slots maps to a defocus phase as
+ * pd = kPdRefSlope * lag + kPdRefBias (R2 0.87, residual 0.15 px rms), with
+ * its in-focus value kPdRefFocus used as the loop's reference.
+ *
+ * The 16 PD pair positions of a 16x16 block are not a plain image: the 8
+ * aperture lines of a block row each sample two x positions 8 px apart, and
+ * the x phase cycles with the line (1, 3, 7, 5, 1, 3, 7, 5), so scattering the
+ * samples onto that 2-px grid and integrating vertically yields one 1-D
+ * profile per sub-aperture.  Summing into the two raw plane columns instead
+ * destroys the phase (measured: R2 collapses from 0.88 to 0.02-0.35).
+ * The structural offset R = L + (1, 0) is 0.5 slot and must be removed from
+ * the correlation, or the peak is biased and R2 drops to 0.58.
+ */
+constexpr double kPdRefSlope = -0.1341;
+constexpr double kPdRefBias = 0.0993;
+constexpr unsigned int kPdRefMaxLag = 10;	/* +-2-px slots */
+constexpr unsigned int kPdRefUps = 4;		/* interpolation of the peak */
+constexpr double kPdRefPairOffset = 0.5;	/* R = L + (1,0) */
+constexpr unsigned int kPdRefFlatWin = 32;	/* profile samples, for r */
+constexpr double kPdRefK = 300.0;		/* DAC/px, EEPROM slope 294..308 */
+/*
+ * The pd this module reports with the scene in focus: the estimator's own
+ * zero, i.e. kPdRefBias plus kPdRefSlope * (the in-focus lag of ~0.5 slot).
+ * Measured 2026-11-17 on the device: 0.036 px at rest (dry trace at lens 512,
+ * r 0.93) and it reproduces the golden zero crossing (lens 488, see
+ * isp/af-analysis/pd-line-grouping.md 7c/8).  In XAGA_AF_PD_REF mode this is
+ * the *constant* reference the jump loop aims at: pd is absolute there, so
+ * latching the live measurement is wrong (it latched -0.81 in the field while
+ * the lens was still moving after a sweep, and the loop chased an unreachable
+ * target).  Override with XAGA_AF_PD_REFVAL.
+ */
+constexpr double kPdRefFocus = 0.036;
+constexpr double kPdRefMinR = 0.8;		/* gate on the normalised r */
 
 /* Static sensor mounting rotation (degrees clockwise), same for all modules. */
 constexpr int kSensorRotation = 270;
@@ -306,6 +375,21 @@ struct XagaCameraInfo {
 	Size pixelArray;
 	bool front;
 	bool af;
+	/*
+	 * Stream the PDAF CAMSV pipe together with the raw pipe (vendor
+	 * "camsv is part of the raw pipeline's ctx" topology) and expose the
+	 * two sub-aperture images as extra streams.
+	 */
+	bool pd = false;
+	/*
+	 * Number of PD lines the sensor's PD virtual channel carries in this
+	 * mode (0 = same as the sensor mode height).  It is 16 * i4BlockNumY
+	 * of the imgsensor PD block map: 217 blocks = 3472 lines for the full
+	 * 4:3 mode, but only 162 blocks = 2592 lines for the 16:9 video mode,
+	 * whose readout is 4640x2612.  Driving the CAMSV with 2612 lines makes
+	 * its TG wait 20 lines past the end of the PD frame and the DMA faults.
+	 */
+	unsigned int pdHeight = 0;
 };
 
 static const XagaCameraInfo xagaCameras[] = {
@@ -317,13 +401,18 @@ static const XagaCameraInfo xagaCameras[] = {
 	{ "Main 720p 16:9 60",  0, 7, { 1280, 720 },   { 4640, 3472 }, false, true },
 	{ "Main 720p 16:9 30",  0, 2, { 1280, 720 },   { 4640, 3472 }, false, true },
 	{ "Main 1080p 16:9 60", 0, 7, { 1920, 1080 },  { 4640, 3472 }, false, true },
-	{ "Main 1440p 16:9 60", 0, 7, { 2560, 1440 },  { 4640, 3472 }, false, true },
+	/* 1440p60 also streams the PD VC internally: this is the mode apps pick */
+	{ "Main 1440p 16:9 60", 0, 7, { 2560, 1440 },  { 4640, 3472 },
+	  false, true, true, 2592 },
 	{ "Main 1440p 16:9 30", 0, 2, { 2560, 1440 },  { 4640, 3472 }, false, true },
 	{ "Main 2160p 16:9 60", 0, 7, { 3840, 2160 },  { 4640, 3472 }, false, true },
 	{ "Main 2160p 16:9 30", 0, 2, { 3840, 2160 },  { 4640, 3472 }, false, true },
 	{ "Ultra Wide",         3, 0, { 1604, 1200 },  { 3264, 2448 }, false, false },
 	{ "Macro",              2, 0, { 1600, 1200 },  { 1600, 1200 }, false, false },
 	{ "Front",              1, 0, { 1604, 1200 },  { 2304, 1728 }, true, false },
+	/* raw 1440p60 + PDAF CAMSV in the same camsys ctx, L/R sub-apertures */
+	{ "Main 1440p 16:9 60 + PD", 0, 7, { 2560, 1440 }, { 4640, 3472 },
+	  false, true, true, 2592 },
 };
 
 class XagaCameraData : public Camera::Private
@@ -333,6 +422,125 @@ public:
 		       const XagaCameraInfo *info)
 		: Camera::Private(pipe), media_(media), info_(info)
 	{
+		if (const char *e = getenv("XAGA_PD_LOG"))
+			pdLogEvery_ = strtoul(e, nullptr, 0);
+		if (const char *e = getenv("XAGA_PD_SLOPE"))
+			pdSlope_ = strtod(e, nullptr);
+		if (const char *e = getenv("XAGA_PD_REF"))
+			pdRef_ = strtod(e, nullptr);
+		/*
+		 * PDAF is the default focus loop on the cameras that stream the
+		 * PD pipe (the "1440p 60 + PD" modes): the disparity is an
+		 * absolute distance signal with an EEPROM slope, the loop is
+		 * calibrated on the module, and the contrast engine cannot
+		 * compete with it for either accuracy or rate.  The contrast
+		 * engine is idled while PD runs (XagaAf::setPdRef).
+		 *
+		 * XAGA_AF_PD=0 / "off" opts out and gives the contrast AF back;
+		 * any other value keeps the explicit forms (1 = PD scan,
+		 * "jump" / 2 = jump straight to the target lens).
+		 */
+		if (info_->pd) {
+			pdAf_ = true;
+			pdJump_ = true;
+			pdRefEn_ = true;
+		}
+
+		if (const char *e = getenv("XAGA_AF_PD")) {
+			if (!strcmp(e, "0") || !strcmp(e, "off")) {
+				pdAf_ = false;
+				pdJump_ = false;
+				pdRefEn_ = false;
+			} else {
+				pdAf_ = atoi(e) != 0 || !strcmp(e, "jump");
+				pdJump_ = atoi(e) == 2 || !strcmp(e, "jump");
+			}
+		}
+
+		if (pdAf_) {
+			if (const char *v = getenv("XAGA_AF_PD_K"))
+				pdJumpK_ = atof(v);
+			if (const char *v = getenv("XAGA_AF_PD_MAX"))
+				pdJumpMax_ = std::max(1, atoi(v));
+			if (const char *v = getenv("XAGA_AF_PD_TRIG"))
+				pdJumpTrig_ = atof(v);
+			if (const char *v = getenv("XAGA_AF_PD_MINJ"))
+				pdJumpMin_ = std::max(1, atoi(v));
+			if (const char *v = getenv("XAGA_AF_PD_TEST"))
+				pdJumpTest_ = atoi(v);
+			if (const char *v = getenv("XAGA_AF_PD_AGGR"))
+				pdJumpAggr_ = atoi(v) != 0;
+			if (const char *v = getenv("XAGA_AF_PD_AGGR_AVG"))
+				pdJumpAggrAvg_ = std::max(1, atoi(v));
+			if (const char *v = getenv("XAGA_AF_PD_AGGR_HOLD"))
+				pdJumpAggrHold_ = strtoul(v, nullptr, 0);
+			if (const char *v = getenv("XAGA_AF_PD_RAW"))
+				pdJumpRaw_ = atoi(v) != 0;
+			if (const char *v = getenv("XAGA_AF_PD_DRY"))
+				pdDry_ = atoi(v) != 0;
+			/*
+			 * XAGA_AF_PD_REF=1: use the per-ROI NCC estimator
+			 * (pd_ref.py) instead of the global LSQ window fit, with
+			 * the EEPROM slope as a fixed gain instead of the
+			 * self-refining one.  Everything else in the loop, and
+			 * the whole old path when this is unset, is untouched.
+			 */
+			if (const char *v = getenv("XAGA_AF_PD_REF"))
+				pdRefEn_ = atoi(v) != 0;
+			if (const char *v = getenv("XAGA_AF_PD_REF_K"))
+				pdRefK_ = atof(v);
+			if (const char *v = getenv("XAGA_AF_PD_REF_R"))
+				pdRefMinR_ = atof(v);
+			if (const char *v = getenv("XAGA_AF_PD_REF_RLOOSE"))
+				pdRefLooseR_ = atof(v);
+			if (const char *v = getenv("XAGA_AF_PD_REF_STUCK"))
+				pdRefStuck_ = std::max(1, atoi(v));
+			/*
+			 * XAGA_AF_PD_REF_ALWAYS=1: jump on every frame with a
+			 * measurement, ignoring the correlation gate, the 0.06 px
+			 * trigger, the 12 DAC dead band, the three-frame sign
+			 * confirmation, the jump limit and the post-jump settle.
+			 * A bring-up tool: it makes the loop hunt at frame rate so
+			 * the direction and the gain can be watched directly.
+			 */
+			if (const char *v = getenv("XAGA_AF_PD_REF_ALWAYS"))
+				pdRefAlways_ = atoi(v) != 0;
+			/*
+			 * XAGA_AF_PD_REFVAL: use a fixed focus disparity instead of
+			 * latching one from the contrast lock.  The disparity at
+			 * focus is a module constant (structural offset + bias), so
+			 * this is the "absolute" PD model: the loop moves the lens
+			 * until disp == REFVAL, wherever the subject is.
+			 */
+			if (const char *v = getenv("XAGA_AF_PD_REFVAL")) {
+				pdJumpRefVal_ = atof(v);
+				pdJumpRefFixed_ = true;
+			}
+			if (const char *v = getenv("XAGA_AF_PD_STEP"))
+				pdJumpStep_ = strtoul(v, nullptr, 0);
+			if (getenv("XAGA_AF_FIXED") || getenv("XAGA_AF_RAMP"))
+				pdAf_ = false;
+			if (const char *v = getenv("XAGA_AF_PD_LO"))
+				pdAfLo_ = atoi(v);
+			if (const char *v = getenv("XAGA_AF_PD_HI"))
+				pdAfHi_ = atoi(v);
+			if (const char *v = getenv("XAGA_AF_PD_COARSE"))
+				pdAfCoarse_ = std::max(2, atoi(v));
+			if (const char *v = getenv("XAGA_AF_PD_FINE"))
+				pdAfFine_ = std::max(2, atoi(v));
+			if (const char *v = getenv("XAGA_AF_PD_SETTLE"))
+				pdAfSettle_ = std::max(1, atoi(v));
+			if (const char *v = getenv("XAGA_AF_PD_TRIG"))
+				pdAfTrig_ = atof(v);
+			if (const char *v = getenv("XAGA_AF_PD_MINCORR"))
+				pdAfMinCorr_ = atof(v);
+			if (const char *v = getenv("XAGA_AF_PD_MINN"))
+				pdAfMinN_ = strtoul(v, nullptr, 0);
+			if (const char *v = getenv("XAGA_AF_PD_AVG"))
+				pdAfAvg_ = std::max(1, atoi(v));
+			if (const char *v = getenv("XAGA_AF_PD_WIN"))
+				pdAfWinPct_ = std::clamp(atoi(v), 5, 100);
+		}
 		describe();
 	}
 
@@ -353,6 +561,50 @@ public:
 	int streamOn();
 	void streamOff();
 	int loadMetaBlob();
+
+	/* PDAF CAMSV pipe: joins the raw ctx as a second pipe, see info_->pd */
+	int setupPd();
+	int configurePd(StreamConfiguration &main);
+	int preparePd();
+	int startPd();
+	void mainRateTick(int64_t stampNs);
+	void stopPd();
+	void handlePdBuffer(FrameBuffer *buffer);
+	bool completePdPair(Request *request, bool useLast);
+	void unpackPd(const uint8_t *src, unsigned int height, uint8_t *l, uint8_t *r);
+	void *mapPdStream(FrameBuffer *buffer);
+	Size pdStreamSize() const;
+	/* One PD disparity measurement over a sensor-coordinate rectangle. */
+	struct PdEstimate {
+		double disparity = 0.0;	/* sensor px, +1.0 is the structural offset */
+		double corr = 0.0;
+		double sharp = 0.0;
+		unsigned int n = 0;
+	};
+
+	PdEstimate estimatePd(unsigned int x0, unsigned int y0, unsigned int x1,
+			      unsigned int y1, unsigned int rowStep) const;
+	/*
+	 * Per-ROI NCC estimator (XAGA_AF_PD_REF=1).  Every sub-ROI of the AF
+	 * window gets its own correlation peak; the median is the measurement
+	 * and the min/max spread says whether the ROI scatter is stable.
+	 */
+	struct PdRef {
+		double pd = 0.0;	/* defocus phase, sensor px */
+		double lag = 0.0;	/* correlation peak, 2-px slots */
+		double corr = 0.0;	/* contrast-normalised correlation */
+		double pdMin = 0.0, pdMax = 0.0;
+		unsigned int nroi = 0;
+	};
+
+	PdRef estimatePdRef() const;
+	void pdRefRoi(const uint16_t *pl, const uint16_t *pr,
+		      unsigned int bx0, unsigned int by0, unsigned int bw,
+		      unsigned int bh, double *lag, double *corr,
+		      unsigned int *samples) const;
+	bool pdRefStuckTick(int clamp);
+	void updatePdPhase();
+	void queuePdFrame(Request *request);
 
 	void sensorSetExpGain(int exposure, int gain);
 
@@ -378,6 +630,185 @@ public:
 	std::unique_ptr<XagaVideoDevice> video_;
 	std::unique_ptr<XagaVideoDevice> metaOut_;
 	std::array<std::unique_ptr<XagaVideoDevice>, kStatsNodes> stats_;
+
+	/*
+	 * PDAF CAMSV.  The CAMSV video node is a normal V4L2 capture device
+	 * whose buffers are queued *without* a media request: inside the shared
+	 * raw ctx they travel through the driver's request-less CAMSV path
+	 * (mtk_cam_sv_req_enqueue + apply_all_buffers), and every frame-done is
+	 * completed standalone by mtk_cam_frame_done_work().
+	 */
+	std::unique_ptr<XagaVideoDevice> pdVideo_;
+	std::unique_ptr<XagaSubdevice> pdSubdev_;
+	std::string pdSubdevName_;	/* CAMSV or MRAW block behind the sv pipe */
+	std::unique_ptr<XagaVideoDevice> pdCamVideo_;	/* its main-stream node */
+	Stream pdLStream_;
+	Stream pdRStream_;
+	std::vector<XagaMem> pdBufs_;
+	std::map<FrameBuffer *, void *> pdMaps_;
+	std::vector<uint8_t> pdLastL_, pdLastR_;	/* last unpacked pair */
+	uint32_t pdLastSeq_ = 0;
+	unsigned int pdFrames_ = 0;
+	unsigned int pdLogEvery_ = 15;
+	/*
+	 * Delivery-rate witness.  The loop can only jump once per PD frame, so
+	 * "it jumps less often in some runs" is a question about this rate: the
+	 * CAMSV channel's own frame period (hardware stamps, so a drop shows up
+	 * as a multiple), versus the time this process spends on each frame.
+	 */
+	int64_t pdStampPrev_ = 0;
+	int64_t pdStampSum_ = 0;
+	int64_t pdStampMin_ = 0;
+	int64_t pdStampMax_ = 0;
+	unsigned int pdStampN_ = 0;
+	uint64_t pdWorkSum_ = 0;	/* ns from entry to re-queue */
+	uint64_t pdTickSum_ = 0;	/* ns inside pdAfTick() */
+	unsigned int pdNoReq_ = 0;	/* frames with no request pending */
+	/*
+	 * Buffers of our own pool that the driver still owns.  The CAMSV
+	 * channel silently drops a frame when it has no buffer to write, so
+	 * this is 8 when this process keeps up and 1 when it is the bottleneck.
+	 */
+	unsigned int statsFrames_ = 0;	/* main/ISP frames, for the rate line */
+	unsigned int pdMainBase_ = 0;
+	int64_t mainStampNs_ = 0;	/* last main frame, for the join gate */
+	/* Main/ISP path rate, logged whether or not the PD node joined. */
+	int64_t mainRatePrev_ = 0;
+	int64_t mainDtSum_ = 0;
+	int64_t mainDtMin_ = 0;
+	int64_t mainDtMax_ = 0;
+	unsigned int mainDtN_ = 0;
+	/* Serialises the buffer path against a PD node cycle from the joiner. */
+	std::mutex pdMutex_;
+	double pdPhase_ = 0.0;
+	double pdPhaseCorr_ = 0.0;
+	double pdSharp_ = 0.0;
+	unsigned int pdPhaseN_ = 0;
+	PdEstimate pdWin_;		/* the AF window's own measurement */
+	PdRef pdRoi_;			/* XAGA_AF_PD_REF measurement */
+	/*
+	 * XAGA_AF_PD_REF worst case in the field: parked too close the
+	 * apertures decorrelate (r 0.33..0.67) exactly while pd asks for the
+	 * far end, the gate rejects every frame and the lens freezes at a
+	 * limit where r cannot recover.  pdRefLooseR_ accepts a large error at
+	 * a low correlation and pdRefStuck_ forces a mid-range recovery.
+	 */
+	double pdRefLooseR_ = 0.40;
+	unsigned int pdRefStuck_ = 10;
+	unsigned int pdRefStuckN_ = 0;	/* consecutive unusable frames */
+	unsigned int pdRefLooseN_ = 0;	/* loose-frame log divider */
+	bool pdRefSwept_ = false;	/* recovery sweep already used */
+	bool pdRefAlways_ = false;	/* XAGA_AF_PD_REF_ALWAYS */
+	int pdRefLastClamp_ = 0;	/* last target pressed on a limit */
+	mutable unsigned int pdRoiBox_[4] = { 0, 0, 0, 0 };	/* bx0,by0,bw,bh */
+	bool pdRefEn_ = false;
+	double pdRefK_ = kPdRefK;	/* DAC per px, fixed (not self-refining) */
+	double pdRefMinR_ = kPdRefMinR;
+	/*
+	 * Disparity -> DAC calibration, from XAGA_PD_SLOPE (lens DAC per
+	 * sensor px) and XAGA_PD_REF (disparity of this module at focus).
+	 * Both are measured once per module with a contrast sweep, see
+	 * pd_fit_cal.py.
+	 */
+	double pdSlope_ = 0.0;
+	double pdRef_ = 0.0;
+	/*
+	 * PD-only AF (XAGA_AF_PD=1).  disp(lens) peaks at the contrast maximum
+	 * on this module (af-stats-and-pdaf.md 10.4), so the scan is a hill
+	 * climb on the centre window's disparity: coarse pass over the AF
+	 * range, fine pass around the winner, then tracking on the same peak.
+	 */
+	bool pdAf_ = false;
+	enum PdAfState { PdAfIdle, PdAfScan, PdAfTrack } pdAfState_ = PdAfIdle;
+	std::vector<int> pdAfPlan_;
+	size_t pdAfIdx_ = 0;
+	unsigned int pdAfHold_ = 0;
+	unsigned int pdAfPhase_ = 0;
+	double pdAfBestDisp_ = 0.0;
+	int pdAfBestLens_ = 512;
+	unsigned int pdAfMiss_ = 0;
+	int pdAfLo_ = 430, pdAfHi_ = 821;
+	unsigned int pdAfCoarse_ = 9, pdAfFine_ = 5, pdAfSettle_ = 3;
+	double pdAfTrig_ = 0.92;
+	double pdAfMinCorr_ = 0.85;
+	double pdAfLooseCorr_ = 0.50;	/* accepted for a large error */
+	unsigned int pdAfMinN_ = 200;
+	unsigned int pdAfAvg_ = 4;	/* frames averaged per probe/jump */
+	double pdAfSum_ = 0.0;
+	unsigned int pdAfAvgCount_ = 0;
+	int pdAfWinPct_ = 25;		/* centre window, % of the sensor crop */
+	bool pdAfWarned_ = false;
+
+	/*
+	 * PD jump mode (XAGA_AF_PD=2 / jump): the contrast engine keeps its
+	 * continuous scan and provides the first lock; the disparity at that
+	 * lens becomes the reference, and every later re-focus is a single
+	 * calibrated jump dac = lens - k*(disp - disp_ref) with the slope k
+	 * refined from the previous jump, exactly the vendor's
+	 * calFocusLensPos() model.
+	 */
+	bool pdJump_ = false;
+	bool pdJumpArmed_ = false;
+	double pdJumpRef_ = 0.0;
+	double pdJumpK_ = 250.0;	/* DAC per sensor px (EEPROM prior) */
+	double pdJumpTrig_ = 0.06;	/* px error that starts a jump */
+	unsigned int pdJumpMax_ = 4;
+	unsigned int pdJumpMin_ = 12;	/* ignore jumps below this, DAC */
+	unsigned int pdJumpIters_ = 0;	/* jump just applied, awaiting score */
+	unsigned int pdJumpCount_ = 0;	/* jumps in the current sequence */
+	unsigned int pdJumpBad_ = 0;	/* consecutive out-of-band frames */
+	unsigned int pdJumpHold_ = 0;
+	int pdJumpDac_ = 0;		/* last applied jump, DAC */
+	double pdJumpErr_ = 0.0;	/* error before that jump */
+	double pdJumpSign_ = 0.0;	/* sign/level of the confirmed error */
+	unsigned int pdJumpWorse_ = 0;	/* consecutive jumps that made it worse */
+	int pdJumpTest_ = 0;		/* one-shot defocus for testing */
+	/*
+	 * XAGA_AF_PD_AGGR=1: jump on every PD frame, no consistency gate and
+	 * no deadband - the raw "does the jump model track this scene" mode,
+	 * for watching the effect by eye.  DISP -> DAC is logged every jump.
+	 */
+	bool pdJumpAggr_ = false;
+	unsigned int pdJumpAggrAvg_ = 1;
+	unsigned int pdJumpAggrHold_ = 0;
+	/*
+	 * XAGA_AF_PD_RAW=1: no gate at all - every PD frame with any samples
+	 * produces a jump.  Neither corr/n nor the deadband nor the iteration
+	 * limit is applied, the only clamp is the lens range.  Meant for
+	 * watching the loop against real scene movement by hand.
+	 */
+	bool pdJumpRaw_ = false;
+	bool pdJumpRefFixed_ = false;	/* XAGA_AF_PD_REFVAL given */
+	double pdJumpRefVal_ = 0.0;
+	unsigned int pdJumpStep_ = 0;	/* max |jump| in DAC, 0 = off */
+	/*
+	 * XAGA_AF_PD_DRY=1: compute every PD measurement and log what the
+	 * loop *would* do, but never move the lens.  The contrast engine is
+	 * left idle too, so the lens stays wherever it is: this is the mode
+	 * for mapping the PD signal against real scene distances by hand
+	 * without the focus actuator confounding it.
+	 */
+	bool pdDry_ = false;
+	void pdApplyLens(int dac, const char *what);
+	void pdJumpTick();
+	void pdAfTick();
+	/*
+	 * The AF window in *sensor* pixels.  Xaga3A keeps its copy in image
+	 * pixels for the software meter, which is not the space the PD planes
+	 * live in, so the sensor rect is latched here when the controls arrive.
+	 */
+	int afSensorX_ = 0;
+	int afSensorY_ = 0;
+	unsigned int afSensorW_ = 0;
+	unsigned int afSensorH_ = 0;
+	std::deque<std::pair<Request *, std::array<FrameBuffer *, 2>>> pdQueue_;
+	unsigned int pdHeight_ = 0;
+	unsigned int pdStride_ = 0;
+	unsigned int pdSize_ = 0;
+	bool pdDumped_ = false;
+	bool pdRawDumped_ = false;
+	bool pdActive_ = false;
+	bool pdStreaming_ = false;
 
 	Stream stream_;
 	Xaga3A a3a_;
@@ -531,6 +962,28 @@ int XagaCameraData::init()
 	sensorName_ = "sensor" + std::to_string(info_->sensor);
 	seninfName_ = "seninf-" + std::to_string(seninfPort[info_->sensor & 3]);
 
+	/*
+	 * XAGA_MEDIA_DUMP=1: the media graph as libcamera sees it.  Needed to
+	 * tell which subdev and pads an sv-imgo pipe of the raw ctx hangs off,
+	 * since the vendor video node for PDAF is not the standalone camsv one.
+	 */
+	if (getenv("XAGA_MEDIA_DUMP")) {
+		for (MediaEntity *e : media_->entities()) {
+			LOG(Xaga, Info) << "MEDIA " << e->name();
+			for (MediaPad *pad : e->pads()) {
+				for (MediaLink *l : pad->links())
+					LOG(Xaga, Info) << "MEDIA   "
+						<< l->source()->entity()->name()
+						<< ":" << l->source()->index()
+						<< " -> "
+						<< l->sink()->entity()->name()
+						<< ":" << l->sink()->index()
+						<< (l->flags() & MEDIA_LNK_FL_ENABLED ?
+						    " [enabled]" : "");
+			}
+		}
+	}
+
 	MediaEntity *sensorEntity = media_->getEntityByName(sensorName_);
 	MediaEntity *seninfEntity = media_->getEntityByName(seninfName_);
 	MediaEntity *rawEntity = media_->getEntityByName("mtk-cam raw-0");
@@ -559,7 +1012,57 @@ int XagaCameraData::init()
 		stats_[i] = std::make_unique<XagaVideoDevice>(entity);
 	}
 
-	for (V4L2Subdevice *subdev : { sensor_.get(), seninf_.get(), raw_.get() }) {
+	if (info_->pd) {
+		MediaEntity *pdVideoEntity =
+			media_->getEntityByName("mtk-cam raw-0 sv-imgo-1");
+		/*
+		 * The raw ctx's sv pipe is backed by a CAMSV block, and that
+		 * block's own sink/source pads carry the geometry the TG is
+		 * programmed from.
+		 */
+		/*
+		 * The sv pipe is backed either by a CAMSV block or by an MRAW
+		 * block; the graph link decides which one the ctx registers
+		 * (used_sv vs used_mraw).  The vendor streams PD on MRAW
+		 * (1a130000.mraw1), and only the MRAW path arms a buffer that
+		 * belongs to a media request.  XAGA_AF_PD_SUBDEV overrides it
+		 * for A/B.
+		 */
+		const char *subdevName = getenv("XAGA_AF_PD_SUBDEV");
+
+		pdSubdevName_ = subdevName && *subdevName ?
+				subdevName : "mtk-cam camsv-0";
+		MediaEntity *pdSubdevEntity =
+			media_->getEntityByName(pdSubdevName_);
+
+		if (!pdVideoEntity || !pdSubdevEntity) {
+			LOG(Xaga, Error) << "Media graph has no PD pipe entities";
+			return -ENODEV;
+		}
+
+		pdVideo_ = std::make_unique<XagaVideoDevice>(pdVideoEntity);
+		pdSubdev_ = std::make_unique<XagaSubdevice>(pdSubdevEntity);
+
+		/*
+		 * The CAMSV block behind the sv pipe takes its TG geometry from
+		 * its own main-stream node's format (mtk_cam_sv_dev_config()
+		 * reads vdev_nodes[MAIN_STREAM_OUT].active_fmt), not from the
+		 * node we capture on.  Left unset it defaults to 8192x6144 and
+		 * the pipe captures nothing useful.
+		 */
+		if (MediaEntity *e = media_->getEntityByName("mtk-cam camsv-0 main-stream"))
+			pdCamVideo_ = std::make_unique<XagaVideoDevice>(e);
+	}
+
+	std::vector<V4L2Subdevice *> subdevs{ sensor_.get(), seninf_.get(),
+					     raw_.get() };
+
+	/* The PD sv pipe is backed by this CAMSV block: keep its link enabled. */
+	if (pdSubdev_)
+		subdevs.push_back(pdSubdev_.get());
+
+
+	for (V4L2Subdevice *subdev : subdevs) {
 		int ret = subdev->open();
 
 		if (ret) {
@@ -572,6 +1075,10 @@ int XagaCameraData::init()
 
 	devices.push_back(video_.get());
 	devices.push_back(metaOut_.get());
+	if (pdVideo_)
+		devices.push_back(pdVideo_.get());
+	if (pdCamVideo_)
+		devices.push_back(pdCamVideo_.get());
 	for (std::unique_ptr<XagaVideoDevice> &dev : stats_)
 		devices.push_back(dev.get());
 
@@ -674,7 +1181,20 @@ int XagaCameraData::setupLinks()
 				    !(src == seninfName_ &&
 				      l->source()->index() == 1))
 					disable = true;
-				if (src == seninfName_ &&
+				/*
+				 * The PD pad's link to the block that backs the
+				 * raw ctx's sv pipe stays enabled: the SENINF
+				 * configures that VC together with the raw one at
+				 * stream start, and mtk_cam_ctx_stream_on() only
+				 * registers the sv pipe from the links that are
+				 * enabled at that moment.
+				 */
+				bool keep_pd = info_->pd && src == seninfName_ &&
+					l->source()->index() >= 6 &&
+					l->source()->index() <= 12 &&
+					sink == pdSubdevName_;
+
+				if (src == seninfName_ && !keep_pd &&
 				    (sink.rfind("mtk-cam camsv-", 0) == 0 ||
 				     sink.rfind("mtk-cam mraw-", 0) == 0))
 					disable = true;
@@ -712,6 +1232,30 @@ int XagaCameraData::setupLinks()
 		LOG(Xaga, Error) << "Failed to enable " << seninfName_
 				 << ":1 -> raw-0:0";
 		return ret;
+	}
+
+	/*
+	 * PDAF: route the sensor's PD virtual channel into the CAMSV pipe.
+	 *
+	 * This link must be enabled *before* the raw node starts streaming:
+	 * mtk_cam_ctx_stream_on() walks the graph of the ctx it is starting and
+	 * registers every CAMSV subdev it finds there (used_sv_num), which is
+	 * what makes the SV pipe part of the raw pipeline's ctx.  Enabling it
+	 * later is refused by the driver.
+	 */
+	if (info_->pd) {
+		link = media_->link(seninfName_, 6, pdSubdevName_.c_str(), 0);
+		if (!link) {
+			LOG(Xaga, Error) << "No PDAF link from " << seninfName_
+					 << ":6 to " << pdSubdevName_;
+			return -ENODEV;
+		}
+
+		ret = link->setEnabled(true);
+		if (ret) {
+			LOG(Xaga, Error) << "Failed to enable the PDAF link";
+			return ret;
+		}
 	}
 
 	return 0;
@@ -1218,6 +1762,15 @@ void XagaCameraData::sensorApplyDefault()
 
 void XagaCameraData::applyAfControls(const ControlList &controls)
 {
+	/*
+	 * PD-only AF owns the lens: a clicked window must not retarget the
+	 * metering block, AfTrigger must not start a contrast sweep and
+	 * LensPosition must not fight the PD loop.  The window stays the
+	 * centre rectangle configured in configure().
+	 */
+	if (pdAf_)
+		return;
+
 	std::optional<int32_t> mode = controls.get(controls::AfMode);
 
 	if (controls.size())
@@ -1281,6 +1834,14 @@ af_ctrl_logged:
 
 		af_.setWindow(valid, window.x, window.y, window.width,
 			      window.height);
+		if (valid) {
+			afSensorX_ = window.x;
+			afSensorY_ = window.y;
+			afSensorW_ = window.width;
+			afSensorH_ = window.height;
+		} else {
+			afSensorW_ = afSensorH_ = 0;
+		}
 		/*
 		 * The software sharpness meter works on the delivered frame, so
 		 * it takes the window in image pixels while the AF engine (and
@@ -1386,6 +1947,1628 @@ unsigned int XagaCameraData::slotOf(V4L2Request *request) const
 }
 
 /* ------------------------------------------------------------------------- */
+/* PDAF (CAMSV) pipe                                                         */
+/* ------------------------------------------------------------------------- */
+
+/*
+ * The two sub-aperture planes handed to userspace.  A CAMSV line carries one
+ * PD pixel per 8 sensor pixels (two per 16-pixel PD block) of one *single*
+ * sub-aperture row, and the 16 lines of a block row are 8 rows x 2
+ * sub-apertures: lines 0..7 are one aperture, lines 8..15 the other one of
+ * the same 8 rows.  Folding the frame to 8 lines per block row puts the two
+ * apertures side by side as two planes of the same geometry, one sensor pixel
+ * apart (i4PosR = i4PosL - (1,0)).
+ */
+Size XagaCameraData::pdStreamSize() const
+{
+	return Size(kPdWidth, pdHeight_ / 2);
+}
+
+/*
+ * The CAMSV pipe taps the sensor's PD virtual channel through SENINF pad 6.
+ * Both the SENINF pad and the two CAMSV pads have to carry the PD geometry
+ * before the raw node is started: mtk_cam_ctx_stream_on() programs the CAMSV
+ * from those formats while it walks the ctx's graph.
+ */
+int XagaCameraData::setupPd()
+{
+	struct v4l2_subdev_format fmt = {};
+	int ret;
+
+	pdHeight_ = info_->pdHeight ? info_->pdHeight : sensorSize_.height;
+
+	fmt.which = V4L2_SUBDEV_FORMAT_ACTIVE;
+	fmt.pad = kPdSeninfPad;
+	fmt.format.width = kPdWidth;
+	fmt.format.height = pdHeight_;
+	fmt.format.code = kPdBusCode;
+	fmt.format.field = V4L2_FIELD_NONE;
+	fmt.format.colorspace = V4L2_COLORSPACE_SRGB;
+
+	ret = seninf_->rawIoctl(VIDIOC_SUBDEV_S_FMT, &fmt);
+	if (ret) {
+		LOG(Xaga, Error) << "SENINF PD S_FMT: " << strerror(errno);
+		return -errno;
+	}
+
+	/*
+	 * The sv pipe takes its geometry from the raw subdev's sv pads.  These
+	 * are best effort: the video node's format is what the driver copies
+	 * into sv_frame_params, so a rejected subdev format is not fatal.
+	 */
+	for (unsigned int pad = 0; pad < 2 && pdSubdev_; pad++) {
+		struct v4l2_subdev_format sf = fmt;
+
+		sf.pad = pad;
+		if (pdSubdev_->rawIoctl(VIDIOC_SUBDEV_S_FMT, &sf))
+			LOG(Xaga, Warning) << "camsv S_FMT pad " << pad << ": "
+					   << strerror(errno);
+	}
+
+	for (unsigned int pad : { kPdSvPad, kPdSvPad2 }) {
+		struct v4l2_subdev_format sf = fmt;
+
+		sf.pad = pad;
+		if (raw_->rawIoctl(VIDIOC_SUBDEV_S_FMT, &sf))
+			LOG(Xaga, Warning) << "raw sv S_FMT pad " << pad << ": "
+					   << strerror(errno);
+	}
+
+	LOG(Xaga, Info) << "PDAF: " << kPdWidth << "x" << pdHeight_
+			<< " on seninf pad " << kPdSeninfPad
+			<< " and the raw ctx's sv pipe (sv-imgo-1)";
+	return 0;
+}
+
+int XagaCameraData::configurePd(StreamConfiguration &main)
+{
+	V4L2DeviceFormat format;
+	int ret;
+
+	(void)main;
+
+	format.fourcc = V4L2PixelFormat(V4L2_PIX_FMT_SBGGR10P);
+	format.size = Size(kPdWidth, pdHeight_);
+
+	ret = pdVideo_->setFormat(&format);
+	if (ret) {
+		LOG(Xaga, Error) << "PD capture S_FMT: " << strerror(-ret);
+		return ret;
+	}
+
+	if (pdCamVideo_) {
+		V4L2DeviceFormat camFmt;
+
+		camFmt.fourcc = V4L2PixelFormat(V4L2_PIX_FMT_SBGGR10P);
+		camFmt.size = Size(kPdWidth, pdHeight_);
+		if (pdCamVideo_->setFormat(&camFmt))
+			LOG(Xaga, Warning) << "CAMSV main-stream S_FMT failed";
+		else
+			LOG(Xaga, Info) << "PDAF CAMSV geometry: " << camFmt.size
+					<< " stride " << camFmt.planes[0].bpl;
+	}
+
+	pdStride_ = format.planes[0].bpl;
+	/*
+	 * The driver prepends 24 bytes of frame metadata to the DMA address,
+	 * so its sizeimage is the payload plus that header - allocate exactly
+	 * what it reports or the DMA writes past the end of the dma-buf
+	 * (CAMSV "imgo_dma_err" and a stalled stream).
+	 */
+	pdSize_ = format.planes[0].size;
+	LOG(Xaga, Info) << "PDAF capture: " << format.size << " stride "
+			<< pdStride_ << " frame " << pdSize_;
+
+	return 0;
+}
+
+/*
+ * The PD buffers belong to the media requests, not to a private queue: the
+ * driver arms the sv pipe from the request's buffers (mtk_cam_req_update ->
+ * mtk_cam_camsv_update_fparam) and finishes it inside the same pipe group as
+ * the raw frame.  Allocating and REQBUFS'ing them has to happen before the
+ * ctx's stream-on, which is triggered by the raw node.
+ */
+int XagaCameraData::preparePd()
+{
+	std::lock_guard<std::mutex> lock(pdMutex_);
+
+	/*
+	 * pdSize_ is exactly 24 (frame metadata prefix) + stride * height.  The
+	 * DMA writes in bursts and the FBC path can append counters, so an
+	 * exactly-sized dma-buf makes the last burst run past the end of the
+	 * mapping and the channel reports a DMA error after a few frames.  Give
+	 * the capture buffer a page of slack.
+	 */
+	size_t size = (pdSize_ + 4095) & ~4095UL;
+	int ret;
+
+	pdBufs_.clear();
+	for (unsigned int i = 0; i < kPdBuffers; i++) {
+		XagaMem mem;
+
+		ret = xagaHeapAlloc(size, &mem, true);
+		if (ret)
+			return ret;
+		pdBufs_.push_back(std::move(mem));
+	}
+
+	ret = pdVideo_->importBuffers(kPdBuffers);
+	if (ret) {
+		LOG(Xaga, Error) << "PD importBuffers: " << strerror(-ret);
+		return ret;
+	}
+
+	LOG(Xaga, Info) << "PDAF pool: " << kPdBuffers << " x " << size
+			<< " bytes, one per request";
+	return 0;
+}
+
+int XagaCameraData::startPd()
+{
+	std::lock_guard<std::mutex> lock(pdMutex_);
+	int ret = pdVideo_->streamOn();
+
+	if (ret) {
+		LOG(Xaga, Error) << "PD streamOn: " << strerror(-ret);
+		return ret;
+	}
+
+	pdStreaming_ = true;
+	LOG(Xaga, Info) << "PDAF pipe streaming (raw ctx sv pipe, per request)";
+	return 0;
+}
+
+/* One line a second for the main path: the reference the PD loop is judged
+ * against, and the only way to see the 60 -> 30 halving (or the 1-2 s stall at
+ * join) without a PD stream in the log. */
+void XagaCameraData::mainRateTick(int64_t stampNs)
+{
+	if (mainRatePrev_ && stampNs > mainRatePrev_) {
+		const int64_t dt = stampNs - mainRatePrev_;
+
+		mainDtSum_ += dt;
+		mainDtN_++;
+		if (!mainDtMin_ || dt < mainDtMin_)
+			mainDtMin_ = dt;
+		if (dt > mainDtMax_)
+			mainDtMax_ = dt;
+	}
+	mainRatePrev_ = stampNs;
+
+	if (mainDtN_ < 60)
+		return;
+
+	LOG(Xaga, Debug) << "XAGA-MAIN rate "
+			<< 1e9 * mainDtN_ / (double)mainDtSum_ << " fps dt avg "
+			<< mainDtSum_ / (double)mainDtN_ / 1e6 << " ms ["
+			<< mainDtMin_ / 1e6 << "," << mainDtMax_ / 1e6
+			<< "] ms" << (pdStreaming_ ? " (PD joined)" : " (PD idle)");
+
+	mainDtSum_ = 0;
+	mainDtMin_ = 0;
+	mainDtMax_ = 0;
+	mainDtN_ = 0;
+}
+
+void XagaCameraData::stopPd()
+{
+	std::lock_guard<std::mutex> lock(pdMutex_);
+
+	if (!pdVideo_)
+		return;
+
+	if (pdStreaming_) {
+		pdVideo_->streamOff();
+		pdStreaming_ = false;
+	}
+
+	pdVideo_->releaseBuffers();
+	pdBufs_.clear();
+	pdQueue_.clear();
+
+	for (auto &entry : pdMaps_) {
+		const FrameBuffer::Plane &plane = entry.first->planes()[0];
+
+		if (entry.second)
+			munmap(entry.second, plane.length);
+	}
+	pdMaps_.clear();
+}
+
+void XagaCameraData::queuePdFrame(Request *request)
+{
+	FrameBuffer *l = request->findBuffer(&pdLStream_);
+	FrameBuffer *r = request->findBuffer(&pdRStream_);
+
+	if (!l || !r)
+		return;
+
+	pdQueue_.push_back({ request, { l, r } });
+}
+
+void *XagaCameraData::mapPdStream(FrameBuffer *buffer)
+{
+	auto it = pdMaps_.find(buffer);
+
+	if (it != pdMaps_.end())
+		return it->second;
+
+	const FrameBuffer::Plane &plane = buffer->planes()[0];
+	void *va = mmap(nullptr, plane.length, PROT_READ | PROT_WRITE,
+			MAP_SHARED, plane.fd.get(), plane.offset);
+
+	if (va == MAP_FAILED) {
+		LOG(Xaga, Error) << "mmap of an L/R buffer failed: "
+				 << strerror(errno);
+		return nullptr;
+	}
+
+	pdMaps_[buffer] = va;
+	return va;
+}
+
+/*
+ * One CAMSV frame per request's L/R pair, see unpackPd(): every line is one
+ * sub-aperture row at 8-pixel sampling, and the block-row's upper 8 lines are
+ * the left aperture, the lower 8 the right one.
+ */
+void XagaCameraData::handlePdBuffer(FrameBuffer *buffer)
+{
+	std::lock_guard<std::mutex> lock(pdMutex_);
+	struct timespec tsEntry = {};
+
+	clock_gettime(CLOCK_MONOTONIC, &tsEntry);
+
+	unsigned int index = pdBufs_.size();
+
+	for (unsigned int i = 0; i < pdBufs_.size(); i++) {
+		if (pdBufs_[i].buffer.get() == buffer) {
+			index = i;
+			break;
+		}
+	}
+
+	if (index == pdBufs_.size() || !pdBufs_[index].va) {
+		LOG(Xaga, Error) << "Unrecognised PDAF buffer";
+		return;
+	}
+
+	/*
+	 * Unpack into the "last frame" copies first: whichever request this
+	 * frame belongs to, and the one that has to fall back to it because its
+	 * own PD frame was dropped, read from here.
+	 */
+	if (pdLastL_.size() != kPdWidth * pdHeight_) {
+		pdLastL_.resize(kPdWidth * pdHeight_);
+		pdLastR_.resize(kPdWidth * pdHeight_);
+	}
+
+	unpackPd(static_cast<const uint8_t *>(pdBufs_[index].va), pdHeight_,
+		 pdLastL_.data(), pdLastR_.data());
+	pdLastSeq_ = buffer->metadata().sequence;
+
+	/*
+	 * XAGA_AF_PD_DUMP=<prefix>: write the two planes once so the live
+	 * frames can be replayed through isp/af-analysis/pd_ref.py.
+	 */
+	if (!pdDumped_ && pdFrames_ >= 40) {
+		if (const char *prefix = getenv("XAGA_AF_PD_DUMP")) {
+			const size_t bytes = (size_t)kPdWidth * (pdHeight_ / 2) *
+					     sizeof(uint16_t);
+			std::string path = std::string(prefix) + "_L.raw";
+			int fd = ::open(path.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
+
+			if (fd >= 0) {
+				(void)!::write(fd, pdLastL_.data(), bytes);
+				::close(fd);
+			}
+			path = std::string(prefix) + "_R.raw";
+			fd = ::open(path.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
+			if (fd >= 0) {
+				(void)!::write(fd, pdLastR_.data(), bytes);
+				::close(fd);
+			}
+			LOG(Xaga, Info) << "XAGA-PD dump " << kPdWidth << "x"
+					<< pdHeight_ / 2 << " at " << prefix
+					<< " pd " << pdRoi_.pd << " lag "
+					<< pdRoi_.lag << " r " << pdRoi_.corr;
+			pdDumped_ = true;
+		}
+	}
+
+	/*
+	 * XAGA_PD_RAW_DUMP=<prefix>: the undecoded CAMSV PD buffer, once, so
+	 * the line interleave can be settled offline instead of guessed.  The
+	 * .txt sidecar carries the geometry the decode needs.
+	 */
+	if (!pdRawDumped_ && pdFrames_ >= 40) {
+		if (const char *prefix = getenv("XAGA_PD_RAW_DUMP")) {
+			const uint8_t *src =
+				static_cast<const uint8_t *>(pdBufs_[index].va);
+			const size_t bytes = (size_t)pdHeight_ * pdStride_;
+			std::string path = std::string(prefix) + ".raw";
+			int fd = ::open(path.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
+
+			if (fd >= 0) {
+				(void)!::write(fd, src, bytes);
+				::close(fd);
+			}
+			path = std::string(prefix) + ".txt";
+			FILE *f = fopen(path.c_str(), "w");
+
+			if (f) {
+				fprintf(f, "pdHeight %u\npdStride %u\npdWidth %u\n"
+					"lens %d\nframes %u\n", pdHeight_,
+					pdStride_, kPdWidth, af_.lensPosition(),
+					pdFrames_);
+				fclose(f);
+			}
+			LOG(Xaga, Debug) << "XAGA-PD raw dump " << pdHeight_ << "x"
+					<< pdStride_ << " at " << prefix;
+			pdRawDumped_ = true;
+		}
+	}
+
+	updatePdPhase();
+	{
+		struct timespec t1 = {}, t2 = {};
+
+		clock_gettime(CLOCK_MONOTONIC, &t1);
+		pdAfTick();
+		clock_gettime(CLOCK_MONOTONIC, &t2);
+		pdTickSum_ += (t2.tv_sec - t1.tv_sec) * 1000000000LL +
+			      (t2.tv_nsec - t1.tv_nsec);
+	}
+	if (pdLogEvery_ && !(pdFrames_ % pdLogEvery_)) {
+		char line[224];
+
+		if (pdSlope_ != 0.0 && pdWin_.n) {
+			/*
+			 * The focus signal: disparity to DAC.  The sign of the
+			 * slope carries the direction (far vs close), the
+			 * magnitude the distance, see pd_fit_cal.py.
+			 */
+			double dac = af_.lensPosition() -
+				     pdSlope_ * (pdWin_.disparity - pdRef_);
+
+			snprintf(line, sizeof(line),
+				 "XAGA-PD phase %+.3f px corr %+.3f sharp %.1f n %u "
+				 "win %+.3f corr %+.3f n %u dac %.0f cur %d seq %u",
+				 pdPhase_, pdPhaseCorr_, pdSharp_, pdPhaseN_,
+				 pdWin_.disparity, pdWin_.corr, pdWin_.n, dac,
+				 af_.lensPosition(), pdLastSeq_);
+		} else {
+			snprintf(line, sizeof(line),
+				 "XAGA-PD phase %+.3f px corr %+.3f sharp %.1f n %u "
+				 "win %+.3f corr %+.3f n %u seq %u",
+				 pdPhase_, pdPhaseCorr_, pdSharp_, pdPhaseN_,
+				 pdWin_.disparity, pdWin_.corr, pdWin_.n,
+				 pdLastSeq_);
+		}
+		LOG(Xaga, Debug) << line;
+
+		/*
+		 * The same periodic trace for the reference estimator, so a lens
+		 * ramp with the PD loop disabled (XAGA_AF_FIXED) still shows
+		 * pd against the lens position.
+		 */
+		if (pdRefEn_ && pdRoi_.nroi) {
+			snprintf(line, sizeof(line),
+				 "XAGA-PD ref pd %+.3f px lag %+.3f r %+.3f "
+				 "roi %u box %u,%u,%u,%u spread [%+.3f,%+.3f] cur %d seq %u",
+				 pdRoi_.pd, pdRoi_.lag, pdRoi_.corr, pdRoi_.nroi,
+				 pdRoiBox_[0], pdRoiBox_[1], pdRoiBox_[2], pdRoiBox_[3],
+				 pdRoi_.pdMin, pdRoi_.pdMax, af_.lensPosition(),
+				 pdLastSeq_);
+			LOG(Xaga, Info) << line;
+		}
+	}
+	pdFrames_++;
+
+	if (!pdQueue_.empty()) {
+		Request *request = pdQueue_.front().first;
+
+		completePdPair(request, false);
+	} else {
+		LOG(Xaga, Debug) << "PDAF frame without a pending request";
+		pdNoReq_++;
+	}
+
+
+	/*
+	 * Once a second: the CAMSV channel's own period (from the hardware
+	 * stamps, so a dropped frame shows up as a 2x/3x dt), how long this
+	 * process holds each buffer, and what the AF tick costs.  A loop that
+	 * cannot keep up with the channel shows up as dt ~= n * work.
+	 */
+	{
+		struct timespec tsExit = {};
+
+		clock_gettime(CLOCK_MONOTONIC, &tsExit);
+		/*
+		 * Local clock, not metadata().timestamp: on the sv-imgo pipe the
+		 * driver leaves the vb2 timestamp at 0/duplicate, which made this
+		 * line report 3-25 fps for a stream the sequence numbers show at
+		 * a steady 60.  What matters here is how fast this process gets
+		 * the buffers.
+		 */
+		const int64_t stamp = tsExit.tv_sec * 1000000000LL +
+				      tsExit.tv_nsec;
+
+		pdWorkSum_ += (tsExit.tv_sec - tsEntry.tv_sec) * 1000000000LL +
+			      (tsExit.tv_nsec - tsEntry.tv_nsec);
+
+		if (pdStampPrev_ && stamp > pdStampPrev_) {
+			const int64_t dt = stamp - pdStampPrev_;
+
+
+			pdStampSum_ += dt;
+			pdStampN_++;
+			if (!pdStampMin_ || dt < pdStampMin_)
+				pdStampMin_ = dt;
+			if (dt > pdStampMax_)
+				pdStampMax_ = dt;
+		}
+		pdStampPrev_ = stamp;
+
+		if (pdStampN_ >= 30) {
+			char path[96], freq[24] = "?";
+			int cpu = sched_getcpu();
+			int fd;
+
+			snprintf(path, sizeof(path),
+				 "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_cur_freq",
+				 cpu < 0 ? 0 : cpu);
+			fd = ::open(path, O_RDONLY);
+			if (fd >= 0) {
+				ssize_t r = ::read(fd, freq, sizeof(freq) - 1);
+
+				if (r > 0) {
+					freq[r] = '\0';
+					freq[strcspn(freq, "\n")] = '\0';
+				} else {
+					strcpy(freq, "?");
+				}
+				::close(fd);
+			}
+
+			const double winS = pdStampSum_ / 1e9;
+			const double mainFps = winS > 0.2 ?
+				(statsFrames_ - pdMainBase_) / winS : 0.0;
+
+			pdMainBase_ = statsFrames_;
+			LOG(Xaga, Debug) << "XAGA-PD rate "
+					<< 1e9 * pdStampN_ / (double)pdStampSum_
+					<< " fps dt avg "
+					<< pdStampSum_ / (double)pdStampN_ / 1e6
+					<< " ms [" << pdStampMin_ / 1e6 << ","
+					<< pdStampMax_ / 1e6 << "] work "
+					<< pdWorkSum_ / (double)pdStampN_ / 1e6
+					<< " ms af "
+					<< pdTickSum_ / (double)pdStampN_ / 1e6
+					<< " ms no-req " << pdNoReq_
+					<< " main " << mainFps << " fps"
+					<< " cpu " << cpu
+					<< " @ " << freq << " kHz";
+
+			pdStampSum_ = 0;
+			pdStampMin_ = 0;
+			pdStampMax_ = 0;
+			pdStampN_ = 0;
+			pdWorkSum_ = 0;
+			pdTickSum_ = 0;
+			pdNoReq_ = 0;
+		}
+	}
+}
+
+/*
+ * Fill and complete the L/R buffers of one request from the most recent PD
+ * frame.  Returns true when the pair was still pending (i.e. this call
+ * completed it).
+ *
+ * A request's L/R buffers must be completed even when no CAMSV frame arrives
+ * for it: libcamera only re-queues a request's buffers once *all* of them are
+ * done, so a single missing PD completion drains the application's queue and
+ * deadlocks the session (the raw pipe keeps running from stale composed CQ
+ * entries while nothing is delivered).
+ */
+bool XagaCameraData::completePdPair(Request *request, bool useLast)
+{
+	auto it = std::find_if(pdQueue_.begin(), pdQueue_.end(),
+			       [request](const std::pair<Request *, std::array<FrameBuffer *, 2>> &e) {
+				       return e.first == request;
+			       });
+
+	if (it == pdQueue_.end())
+		return false;
+
+	std::array<FrameBuffer *, 2> buffers = it->second;
+	pdQueue_.erase(it);
+
+	for (unsigned int i = 0; i < 2; i++) {
+		uint8_t *dst = static_cast<uint8_t *>(mapPdStream(buffers[i]));
+		const std::vector<uint8_t> &src = i ? pdLastR_ : pdLastL_;
+
+		if (!dst)
+			continue;
+
+		if (src.size() == static_cast<size_t>(kPdWidth) * pdHeight_)
+			memcpy(dst, src.data(), src.size());
+		else if (!useLast)
+			memset(dst, 0, static_cast<size_t>(kPdWidth) * pdHeight_);
+
+		buffers[i]->_d()->metadata().planes()[0].bytesused =
+			kPdWidth * pdHeight_;
+		buffers[i]->_d()->metadata().sequence = pdLastSeq_;
+	}
+
+	bool done = pipe()->completeBuffer(request, buffers[0]);
+	done = pipe()->completeBuffer(request, buffers[1]) || done;
+	if (done)
+		pipe()->completeRequest(request);
+
+	return true;
+}
+
+/*
+ * Split one CAMSV PD frame into its two sub-aperture planes.
+ *
+ * A line holds kPdWidth RAW10 values = one PD pixel per 8 sensor pixels (two
+ * per 16-pixel PD block) of one sub-aperture row.  The 16 lines of a PD block
+ * row are 8 sensor rows x 2 sub-apertures: lines 0..7 carry one aperture,
+ * lines 8..15 the other one of the same 8 rows (measured on live captures: the
+ * two groups are 1 sensor pixel apart, i.e. i4PosL vs i4PosR, and correlate at
+ * 0.99).  So folding every block row onto 8 rows yields the L/R pair planes.
+ */
+void XagaCameraData::unpackPd(const uint8_t *src, unsigned int height,
+			      uint8_t *l, uint8_t *r)
+{
+	for (unsigned int y = 0; y < height; y++) {
+		const uint8_t *line = src + y * pdStride_;
+		/*
+		 * The two sub-apertures are interleaved line by line inside a
+		 * block row's 16 PD lines: even lines are the left aperture,
+		 * odd lines the right one (measured on the device, see
+		 * isp/af-analysis/pd-line-grouping.md - splitting the halves
+		 * 0-7 / 8-15 instead leaves the planes the same image 4 rows
+		 * apart and the disparity does not follow the lens at all).
+		 */
+		unsigned int slot = y & 15;
+		unsigned int row = (y >> 4) * 8 + (slot >> 1);
+		uint8_t *plane = (slot & 1) ? r : l;
+		uint16_t *out = reinterpret_cast<uint16_t *>(plane +
+				(size_t)row * kPdWidth * sizeof(uint16_t));
+
+		for (unsigned int x = 0; x < kPdWidth; x += 4) {
+			unsigned int b0 = line[0], b1 = line[1], b2 = line[2];
+			unsigned int b3 = line[3], b4 = line[4];
+
+			out[x + 0] = (b0 << 2) | (b4 & 3);
+			out[x + 1] = (b1 << 2) | ((b4 >> 2) & 3);
+			out[x + 2] = (b2 << 2) | ((b4 >> 4) & 3);
+			out[x + 3] = (b3 << 2) | ((b4 >> 6) & 3);
+			line += 5;
+		}
+	}
+}
+
+/*
+ * Signed sub-aperture disparity in sensor pixels.
+ *
+ * Consecutive PD samples along a line are 8 sensor pixels apart, so with
+ * R = L(x - s/8) the pair satisfies R - L = -(s/8) dL/di and a least squares
+ * fit of R - L against the central difference of L gives s.  s = +1.0 px is
+ * the structural offset of the two sampling grids (i4PosR = i4PosL - 1); a
+ * defocused image moves it away from that, in opposite directions on either
+ * side of focus.
+ *
+ * Both planes are low-passed along x before the fit (two [1 2 1] passes):
+ * PD samples are 8 px apart, so scene detail finer than 16 px aliases on that
+ * grid and folds the gradient model - the filter keeps the disparity in the
+ * range where the linear model holds.  Masked samples keep clipped highlights
+ * and the black level from biasing the fit.
+ */
+/*
+ * Pixel noise variance of the PD planes, from the second difference of the
+ * *unsmoothed* samples: for a locally smooth signal (x[i+1] - 2x[i] + x[i-1])
+ * is ~0, so its median square / 6 is the noise variance (median used so scene
+ * edges do not dominate).  Subsampled: a few thousand samples are plenty.
+ */
+static double pdNoiseVariance(const uint16_t *plane, unsigned int rows)
+{
+	std::vector<float> v;
+
+	v.reserve(8192);
+	for (unsigned int y = 0; y < rows; y += 4) {
+		const uint16_t *p = plane + (size_t)y * kPdWidth;
+
+		for (unsigned int x = 1; x + 1 < kPdWidth; x += 8)
+			v.push_back(static_cast<float>(static_cast<int>(p[x + 1]) -
+						       2 * static_cast<int>(p[x]) +
+						       static_cast<int>(p[x - 1])));
+	}
+
+	if (v.empty())
+		return 0.0;
+
+	std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
+	double med = v[v.size() / 2];
+
+	return med * med / 6.0;
+}
+
+/*
+ * The disparity fit is an errors-in-variables problem: pixel noise inflates
+ * sum(G^2) but not sum(d*G), which scales the estimate down (the classic
+ * attenuation bias - it made the same lens read +2.9 px in a bright frame and
+ * +1.7 px in a darker one).  Removing n * k * sigma^2 from the denominator
+ * undoes it; k was measured on captured frames by injecting noise of known
+ * variance (see af-stats-and-pdaf.md 11).
+ */
+constexpr double kPdNoiseCoef = 0.181;
+
+static void pdSmoothRow(const uint16_t *in, float *out, unsigned int n)
+{
+	float a[2][kPdWidth];
+
+	for (unsigned int i = 0; i < n; i++)
+		a[0][i] = in[i];
+
+	for (unsigned int pass = 0; pass < 2; pass++) {
+		const float *src = a[pass & 1];
+		float *dst = a[(pass + 1) & 1];
+
+		for (unsigned int i = 0; i < n; i++) {
+			float l = i ? src[i - 1] : src[0];
+			float r = i + 1 < n ? src[i + 1] : src[n - 1];
+
+			dst[i] = (l + 2.0f * src[i] + r) * 0.25f;
+		}
+	}
+
+	memcpy(out, a[0], n * sizeof(float));
+}
+
+XagaCameraData::PdEstimate
+XagaCameraData::estimatePd(unsigned int x0, unsigned int y0, unsigned int x1,
+			   unsigned int y1, unsigned int rowStep) const
+{
+	PdEstimate e;
+	const unsigned int rows = pdHeight_ / 2;
+	const uint16_t *lp = reinterpret_cast<const uint16_t *>(pdLastL_.data());
+	const uint16_t *rp = reinterpret_cast<const uint16_t *>(pdLastR_.data());
+	double num = 0.0, den = 0.0;
+	double sl = 0.0, sr = 0.0, sll = 0.0, srr = 0.0, slr = 0.0;
+	float rowL[kPdWidth], rowR[kPdWidth];
+	unsigned int c0, c1, r0, r1;
+
+	if (!rows || pdLastL_.empty() || pdLastR_.empty())
+		return e;
+
+	/*
+	 * Sensor x -> PD column (8 px per sample), sensor y -> block row
+	 * (16 px, 8 sampled rows per block).  Windows are rounded outwards so
+	 * a partial block is still used.
+	 */
+	c0 = std::clamp(x0 / 8, 0u, kPdWidth - 2);
+	c1 = std::clamp((x1 + 7) / 8, c0 + 2, kPdWidth - 1);
+	r0 = std::min((y0 / 16) * 8, rows - 1);
+	r1 = std::min(((y1 + 15) / 16) * 8 + 8, rows);
+	if (r1 <= r0 || c1 <= c0 + 1)
+		return e;
+
+	for (unsigned int y = r0; y < r1; y += rowStep) {
+		const uint16_t *l = lp + (size_t)y * kPdWidth;
+		const uint16_t *r = rp + (size_t)y * kPdWidth;
+
+		pdSmoothRow(l, rowL, kPdWidth);
+		pdSmoothRow(r, rowR, kPdWidth);
+
+		for (unsigned int x = c0 + 1; x + 1 < c1; x++) {
+			float lv = rowL[x], rv = rowR[x];
+			double g, d;
+
+			if (lv <= 64 || lv >= 1016 || rv <= 64 || rv >= 1016)
+				continue;
+
+			g = (rowL[x + 1] - rowL[x - 1]) * 0.5;
+			d = rv - lv;
+			num += d * g;
+			den += g * g;
+			sl += lv;
+			sr += rv;
+			sll += (double)lv * lv;
+			srr += (double)rv * rv;
+			slr += (double)lv * rv;
+			e.n++;
+		}
+	}
+
+	if (!e.n || den <= 0.0)
+		return e;
+
+	e.sharp = den / e.n;
+
+	double sigma2 = (pdNoiseVariance(lp, rows) + pdNoiseVariance(rp, rows)) * 0.5;
+	double denCorr = den - e.n * kPdNoiseCoef * sigma2;
+
+	/*
+	 * When noise dominates there is nothing left to measure: report it as
+	 * "no measurement" instead of a shrunk, misleading number.
+	 */
+	if (denCorr < 0.25 * den) {
+		e.n = 0;
+		return e;
+	}
+
+	e.disparity = -8.0 * num / denCorr;
+
+	double vl = e.n * sll - sl * sl;
+	double vr = e.n * srr - sr * sr;
+
+	e.corr = (vl > 0.0 && vr > 0.0) ?
+		(e.n * slr - sl * sr) / std::sqrt(vl * vr) : 0.0;
+	return e;
+}
+
+/*
+ * The 8 aperture lines of a block row each sample two x positions 8 px apart,
+ * and the x phase cycles with the line: the EEPROM pair positions 2*j / 2*j+1
+ * give (1,9), (3,11), (7,15), (5,13) for lines 0..3 and again for 4..7.  On
+ * the 2-px PD grid those are the x indices below.
+ */
+static const unsigned int kPdXPhase[8][2] = {
+	{ 0, 4 }, { 1, 5 }, { 3, 7 }, { 2, 6 },
+	{ 0, 4 }, { 1, 5 }, { 3, 7 }, { 2, 6 },
+};
+
+/* Linear interpolation of v[0..n-1] at a fractional position. */
+static double pdLerp(const float *v, unsigned int n, double pos)
+{
+	if (pos <= 0.0)
+		return v[0];
+	if (pos >= static_cast<double>(n - 1))
+		return v[n - 1];
+
+	unsigned int i = static_cast<unsigned int>(pos);
+	double f = pos - i;
+
+	return v[i] * (1.0 - f) + v[i + 1] * f;
+}
+
+/*
+ * Sub-pixel peak of the normalised cross-correlation of two 1-D profiles, in
+ * 2-px slots.  b is evaluated at a + pairOffset (the structural R = L + (1,0)
+ * offset), the search covers +-maxLag slots of a x-ups interpolated grid and
+ * the peak is refined with the same 3-point parabola the vendor uses.
+ */
+static double pdNccLag(const std::vector<float> &a0,
+		       const std::vector<float> &b0, double pairOffset,
+		       double *rOut)
+{
+	const unsigned int n = a0.size();
+	const unsigned int m = (n - 1) * kPdRefUps + 1;
+	const int lim = kPdRefMaxLag * kPdRefUps;
+	std::vector<float> a(m), b(m);
+	double ma = 0.0, mb = 0.0;
+
+	for (unsigned int i = 0; i < m; i++) {
+		double pos = static_cast<double>(i) / kPdRefUps;
+
+		a[i] = pdLerp(a0.data(), n, pos);
+		b[i] = pdLerp(b0.data(), n, pos + pairOffset);
+		ma += a[i];
+		mb += b[i];
+	}
+	ma /= m;
+	mb /= m;
+	for (unsigned int i = 0; i < m; i++) {
+		a[i] -= ma;
+		b[i] -= mb;
+	}
+
+	std::vector<double> curve(2 * lim + 1, 0.0);
+	double best = -2.0;
+	int bestK = 0;
+
+	for (int k = -lim; k <= lim; k++) {
+		unsigned int ia = k > 0 ? k : 0;
+		unsigned int ib = k < 0 ? -k : 0;
+		unsigned int cnt = m - (k > 0 ? k : -k);
+		double saa = 0.0, sbb = 0.0, sab = 0.0;
+
+		for (unsigned int i = 0; i < cnt; i++) {
+			double x = a[ia + i], y = b[ib + i];
+
+			saa += x * x;
+			sbb += y * y;
+			sab += x * y;
+		}
+
+		double r = (saa > 0.0 && sbb > 0.0) ? sab / std::sqrt(saa * sbb) : 0.0;
+
+		curve[k + lim] = r;
+		if (r > best) {
+			best = r;
+			bestK = k;
+		}
+	}
+
+	double d = 0.0;
+
+	if (bestK > -lim && bestK < lim) {
+		double lo = curve[bestK + lim - 1], mid = curve[bestK + lim];
+		double hi = curve[bestK + lim + 1];
+		double den = lo - 2.0 * mid + hi;
+
+		if (den != 0.0)
+			d = 0.5 * (lo - hi) / den;
+	}
+	if (rOut)
+		*rOut = best;
+
+	return (bestK + d) / kPdRefUps;
+}
+
+/* Divide a profile by its local mean: the aperture envelope carries no phase,
+ * and the contrast-normalised correlation is what tracks the vendor's
+ * confidence (Spearman 0.82 on the golden set). */
+static void pdFlatField(std::vector<float> &v)
+{
+	const unsigned int n = v.size();
+	const unsigned int k = std::min<unsigned int>(kPdRefFlatWin, n / 2);
+
+	if (k < 2)
+		return;
+
+	std::vector<float> sm(n);
+
+	for (unsigned int i = 0; i < n; i++) {
+		unsigned int lo = i >= k / 2 ? i - k / 2 : 0;
+		unsigned int hi = std::min(n, lo + k);
+		double s = 0.0;
+
+		for (unsigned int j = lo; j < hi; j++)
+			s += v[j];
+		sm[i] = s / (hi - lo);
+	}
+	for (unsigned int i = 0; i < n; i++)
+		v[i] /= std::max(std::fabs(sm[i]), 1.0f);
+}
+
+/*
+ * One sub-ROI: scatter its 16 pair positions per block onto the 2-px grid,
+ * integrate vertically, correlate.  Returns the peak lag in slots and the
+ * contrast-normalised correlation of the same pair of profiles.
+ */
+void XagaCameraData::pdRefRoi(const uint16_t *pl, const uint16_t *pr,
+			      unsigned int bx0, unsigned int by0,
+			      unsigned int bw, unsigned int bh, double *lag,
+			      double *corr, unsigned int *samples) const
+{
+	const unsigned int n = bw * 8;
+	std::vector<float> la(n, 0.0f), ra(n, 0.0f);
+
+	for (unsigned int j = 0; j < 8; j++) {
+		for (unsigned int i = 0; i < 2; i++) {
+			const unsigned int slot = kPdXPhase[j][i];
+
+			for (unsigned int r = 0; r < bh; r++) {
+				const size_t off = (size_t)((by0 + r) * 8 + j) * kPdWidth +
+						   bx0 * 2 + i;
+				const uint16_t *l = pl + off;
+				const uint16_t *rr = pr + off;
+
+				for (unsigned int b = 0; b < bw; b++) {
+					la[b * 8 + slot] += l[b * 2];
+					ra[b * 8 + slot] += rr[b * 2];
+				}
+			}
+		}
+	}
+
+	std::vector<float> lf(la), rf(ra);
+
+	pdFlatField(lf);
+	pdFlatField(rf);
+	double r = 0.0;
+
+	*lag = pdNccLag(la, ra, kPdRefPairOffset, nullptr);
+	(void)pdNccLag(lf, rf, kPdRefPairOffset, &r);
+	*corr = r;
+	*samples = bw * bh * 16;
+}
+
+/*
+ * Per-ROI PD measurement over the AF window, split into the same 3x3 sub-ROI
+ * grid the vendor uses.  The median is the estimate; the spread is reported so
+ * the field logs say whether the ROI scatter is stable.
+ */
+XagaCameraData::PdRef XagaCameraData::estimatePdRef() const
+{
+	PdRef out;
+
+	/*
+	 * Everything derives from the plane height: 2592 PD lines in 1440p60
+	 * give 162 block rows and 1296 plane rows, the full 4:3 mode 217/1736.
+	 */
+	const unsigned int planeRows = pdHeight_ / 2;
+	const unsigned int blkNumX = kPdWidth / 2;
+	const unsigned int blkNumY = planeRows / 8;
+
+	/* pdLastL_ is a byte vector holding kPdWidth u16 per plane row. */
+	const size_t need = (size_t)kPdWidth * planeRows * sizeof(uint16_t);
+
+	if (!planeRows || pdLastL_.size() < need ||
+	    pdLastR_.size() < need)
+		return out;
+
+	const uint16_t *pl = reinterpret_cast<const uint16_t *>(pdLastL_.data());
+	const uint16_t *pr = reinterpret_cast<const uint16_t *>(pdLastR_.data());
+
+	/*
+	 * ROI: the centre pdAfWinPct_ window, in block coordinates.
+	 *
+	 * Deriving it in block space (rather than from the AF window in sensor
+	 * px) is deliberate: the PD plane covers the mode's readout height (2592
+	 * lines = 162 block rows in 1440p60) while the AF window is expressed
+	 * in the full 3472-line array, and the crop between the two is not
+	 * modelled here.  A centred percentage window is invariant to that
+	 * crop, which is why it is the one assumption this port needs.
+	 */
+	unsigned int bw = blkNumX * pdAfWinPct_ / 100;
+	unsigned int bh = blkNumY * pdAfWinPct_ / 100;
+
+	bw = std::clamp(bw, 6u, blkNumX);
+	bh = std::clamp(bh, 6u, blkNumY);
+
+	unsigned int bx0 = (blkNumX - bw) / 2;
+	unsigned int by0 = (blkNumY - bh) / 2;
+
+	pdRoiBox_[0] = bx0;
+	pdRoiBox_[1] = by0;
+	pdRoiBox_[2] = bw;
+	pdRoiBox_[3] = bh;
+
+	std::vector<double> pds, lags, rs;
+	const unsigned int sw = std::max(2u, bw / 3);
+	const unsigned int sh = std::max(2u, bh / 3);
+
+	for (unsigned int ry = 0; ry < 3; ry++) {
+		for (unsigned int rx = 0; rx < 3; rx++) {
+			unsigned int sx = bx0 + rx * sw;
+			unsigned int sy = by0 + ry * sh;
+			double lag = 0.0, r = 0.0;
+			unsigned int samples = 0;
+
+			if (sx + sw > blkNumX || sy + sh > blkNumY)
+				continue;
+
+			pdRefRoi(pl, pr, sx, sy, sw, sh, &lag, &r, &samples);
+			if (!samples || r < 0.1)
+				continue;
+
+			lags.push_back(lag);
+			rs.push_back(r);
+			pds.push_back(kPdRefSlope * lag + kPdRefBias);
+		}
+	}
+
+	if (pds.empty())
+		return out;
+
+	auto median = [](std::vector<double> &v) {
+		std::sort(v.begin(), v.end());
+		return v[v.size() / 2];
+	};
+
+	out.pdMin = *std::min_element(pds.begin(), pds.end());
+	out.pdMax = *std::max_element(pds.begin(), pds.end());
+	out.pd = median(pds);
+	out.lag = median(lags);
+	out.corr = median(rs);
+	out.nroi = pds.size();
+
+	return out;
+}
+
+/*
+ * XAGA_AF_PD_REF recovery.  Called for every frame the loop cannot act on:
+ * clamp < 0 means the target was pressed against pdAfLo_, > 0 against pdAfHi_,
+ * 0 that there was no usable measurement at all.  After pdRefStuck_ such frames
+ * in a row, and only if the last decision was pressed against a limit, move to
+ * the middle of the AF range so the estimator gets a scene it can correlate
+ * again; at a limit the lens can sit in a defocused state where the apertures
+ * never decorrelate back (field: r 0.33 for 5 s at lens 821).  The reference
+ * and the armed state are deliberately left alone.
+ */
+bool XagaCameraData::pdRefStuckTick(int clamp)
+{
+	if (!pdRefEn_)
+		return false;
+
+	if (clamp)
+		pdRefLastClamp_ = clamp;
+	if (++pdRefStuckN_ < pdRefStuck_)
+		return false;
+
+	if (!pdRefLastClamp_) {
+		pdRefStuckN_ = 0;
+		return false;
+	}
+
+	/* Never fight the contrast engine while it is sweeping. */
+	if (af_.state() == XagaAf::Scanning) {
+		pdRefStuckN_ = 0;
+		return false;
+	}
+
+	const unsigned int frames = pdRefStuckN_;
+
+	pdRefStuckN_ = 0;
+	pdRefLastClamp_ = 0;
+
+	/*
+	 * First choice: one contrast sweep.  Where the lens is stuck the PD
+	 * estimator is blind (that is why it is stuck), while the contrast
+	 * engine still has the scene.  It parks the lens on its own peak and
+	 * the PD loop resumes from there with the constant reference; the
+	 * sweep owns the lens while it runs (see the Scanning guard above).
+	 * If that did not help and we stall again, fall back to the mid-range
+	 * move so the lens at least leaves the limit.
+	 */
+	if (!pdRefSwept_) {
+		pdRefSwept_ = true;
+		LOG(Xaga, Info) << "XAGA-AF-PD-REF stuck: contrast sweep after "
+				<< frames << " frames at " << af_.lensPosition()
+				<< " (pd " << pdRoi_.pd << " r " << pdRoi_.corr
+				<< " ref " << pdJumpRef_ << ")";
+		af_.trigger();
+		return true;
+	}
+
+	const int mid = (pdAfLo_ + pdAfHi_) / 2;
+
+	pdRefSwept_ = false;
+	LOG(Xaga, Info) << "XAGA-AF-PD-REF stuck: recovery to " << mid
+			<< " after " << frames << " frames at "
+			<< af_.lensPosition() << " (pd " << pdRoi_.pd << " r "
+			<< pdRoi_.corr << " ref " << pdJumpRef_ << ", sweep did"
+			<< " not help)";
+	pdApplyLens(mid, "stuck recovery");
+	pdJumpHold_ = pdAfSettle_;
+
+	return true;
+}
+
+void XagaCameraData::updatePdPhase()
+{
+	PdEstimate all = estimatePd(0, 0, sensorSize_.width, sensorSize_.height, 2);
+	pdPhase_ = all.disparity;
+	pdPhaseCorr_ = all.corr;
+	pdSharp_ = all.sharp;
+	pdPhaseN_ = all.n;
+
+	if (afSensorW_ && afSensorH_)
+		pdWin_ = estimatePd(afSensorX_, afSensorY_,
+				    afSensorX_ + afSensorW_,
+				    afSensorY_ + afSensorH_, 1);
+	else
+		pdWin_ = all;
+
+	/*
+	 * XAGA_AF_PD_REF=1: run the per-ROI NCC estimator as well, so both
+	 * numbers come from the same frame and the A/B is a fair comparison.
+	 */
+	if (pdRefEn_)
+		pdRoi_ = estimatePdRef();
+}
+
+/*
+ * PD-only autofocus.
+ *
+ * The centre window's disparity is the only focus signal; contrast
+ * statistics are not read and the application cannot retarget the window.
+ * On this module disp(lens) has its maximum at the contrast peak (measured
+ * on the live sensor, af-stats-and-pdaf.md 10.4), so the scan maximises it:
+ * a coarse pass over 430..821, a fine pass around the winner, then tracking
+ * that keeps the peak.  A drop of the disparity to < pdAfTrig_ * best for
+ * three frames means the scene or the distance changed: rescan.
+ */
+void XagaCameraData::pdApplyLens(int dac, const char *what)
+{
+	if (pdDry_) {
+		LOG(Xaga, Info) << "XAGA-AF-PD dry: would set lens " << dac
+				<< " (" << what << "), staying at "
+				<< af_.lensPosition();
+		return;
+	}
+	af_.setManualLens(dac);
+}
+
+/*
+ * PD jump mode: measure the disparity error against the reference latched
+ * at the last in-focus lens, and move the lens by -k*err in one step.  k
+ * starts from the EEPROM prior (~250 DAC/px) and is refined from the result
+ * of every jump, so the second step already lands close.
+ */
+void XagaCameraData::pdJumpTick()
+{
+	/*
+	 * XAGA_AF_PD_REF=1: the per-ROI NCC estimator replaces the global LSQ
+	 * window fit for the whole loop; the gain becomes the EEPROM slope
+	 * constant instead of the self-refining one, and the gate is the
+	 * contrast-normalised correlation of that estimator.
+	 */
+	const double disp = pdRefEn_ ? pdRoi_.pd : pdWin_.disparity;
+	const double corr = pdRefEn_ ? pdRoi_.corr : pdWin_.corr;
+	const unsigned int n = pdRefEn_ ? pdRoi_.nroi : pdWin_.n;
+	const double gain = pdRefEn_ ? pdRefK_ : pdJumpK_;
+	const bool ok = pdRefEn_ ? (n > 0 && (pdRefAlways_ ||
+					      corr >= pdRefMinR_))
+				 : (pdJumpRaw_ ? n > 0
+					       : (n >= pdAfMinN_ &&
+						  corr >= pdAfMinCorr_));
+
+	/*
+	 * One trace line per PD frame in dry mode: the A/B needs the raw
+	 * measurement even when the loop decides to sit still.
+	 */
+	if (pdRefEn_ && pdDry_ && n)
+		LOG(Xaga, Debug) << "XAGA-AF-PD-REF meas: pd " << pdRoi_.pd
+				<< " lag " << pdRoi_.lag << " r " << pdRoi_.corr
+				<< " roi " << pdRoi_.nroi << " spread ["
+				<< pdRoi_.pdMin << "," << pdRoi_.pdMax << "]"
+				<< " ref " << pdJumpRef_ << " armed "
+				<< pdJumpArmed_ << " K " << gain << " cur "
+				<< af_.lensPosition();
+
+	if (!pdJumpArmed_) {
+		if (pdJumpRefFixed_) {
+			pdJumpRef_ = pdJumpRefVal_;
+			pdJumpArmed_ = true;
+			pdJumpIters_ = 0;
+			pdJumpCount_ = 0;
+			pdJumpBad_ = 0;
+			pdJumpHold_ = 0;
+			LOG(Xaga, Info) << "XAGA-AF-PD fixed disp_ref "
+					<< pdJumpRef_ << " (XAGA_AF_PD_REFVAL)"
+					<< ", lens " << af_.lensPosition()
+					<< ", k " << pdJumpK_;
+			return;
+		}
+		/*
+		 * REF mode: pd is absolute, so the reference is the module
+		 * constant kPdRefFocus, never the live measurement - arming with
+		 * the live value right after a contrast sweep latched -0.81 in
+		 * the field (the lens was still moving at extreme close focus)
+		 * and the loop then chased a target it could not reach.  Arm on
+		 * the first frame with a measurement; no contrast lock needed,
+		 * because the contrast engine is idled in this mode.
+		 */
+		if (pdRefEn_) {
+			if (!n)
+				return;
+
+			pdJumpRef_ = kPdRefFocus;
+			pdJumpArmed_ = true;
+			pdJumpIters_ = 0;
+			pdJumpCount_ = 0;
+			pdJumpBad_ = 0;
+			pdJumpHold_ = 0;
+			pdRefStuckN_ = 0;
+			pdRefSwept_ = false;
+			if (pdRefAlways_)
+				LOG(Xaga, Info) << "XAGA-AF-PD-REF always:"
+						<< " jumping on every frame";
+			LOG(Xaga, Info) << "XAGA-AF-PD-REF armed: ref "
+					<< pdJumpRef_ << " (kPdRefFocus, constant)"
+					<< " pd " << pdRoi_.pd << " r "
+					<< pdRoi_.corr << " lens "
+					<< af_.lensPosition() << " k " << gain;
+			return;
+		}
+
+		/* Dry mode has no contrast lock to wait for: arm on the first
+		 * frame and treat wherever the lens sits as the reference. */
+		if (pdDry_) {
+			if (!n)
+				return;
+		} else if (af_.state() != 2 /* XagaAf::Focused */ || !ok) {
+			return;
+		}
+
+		pdJumpRef_ = disp;
+		pdJumpArmed_ = true;
+		pdJumpIters_ = 0;
+		pdJumpCount_ = 0;
+		pdJumpBad_ = 0;
+		pdJumpHold_ = 0;
+		LOG(Xaga, Info) << "XAGA-AF-PD jump armed: disp_ref "
+				<< pdJumpRef_ << " lens " << af_.lensPosition()
+				<< " k " << gain
+				<< (pdRefEn_ ? " (per-ROI NCC)" : " (window LSQ)");
+
+		/* XAGA_AF_PD_TEST: falsify the focus to watch it recover. */
+		if (pdJumpTest_) {
+			int dac = std::clamp(af_.lensPosition() + pdJumpTest_, 0, 1023);
+
+			LOG(Xaga, Info) << "XAGA-AF-PD test defocus -> lens " << dac;
+			pdApplyLens(dac, "test defocus");
+			pdJumpHold_ = pdAfSettle_;
+		}
+		return;
+	}
+
+	if (pdJumpHold_) {
+		pdJumpHold_--;
+		if (!pdJumpHold_) {
+			pdAfSum_ = 0.0;
+			pdAfAvgCount_ = 0;
+		}
+		return;
+	}
+	/*
+	 * A large error is believable even when the correlation is poor:
+	 * correlation drops exactly when the lens is far out of focus, i.e.
+	 * when the loop most needs to move.  Gating on 0.85 there is what left
+	 * the lens parked at 430 in the 13:50 log (win corr 0.78); on the
+	 * reference path a hard r >= 0.8 is what froze it at 821 (r 0.33 while
+	 * pd asked for 401).  Accept a large error on a loose correlation, and
+	 * count the frames where even that fails so the stuck detector can
+	 * rescue the lens.
+	 */
+	if (!ok) {
+		/* The LSQ path keeps its own thresholds; only the reference path
+		 * gets the new loose gate. */
+		const unsigned int need = pdRefEn_ ? 1u : pdAfMinN_;
+		const double minCorr = pdRefEn_ ? pdRefLooseR_ : pdAfLooseCorr_;
+		const bool loose = n >= need && corr >= minCorr &&
+				   std::fabs(disp - pdJumpRef_) > 0.25;
+
+		if (!loose) {
+			pdRefStuckTick(0);
+			return;
+		}
+		/* Rate-limited: at extreme defocus most frames take this path. */
+		if (pdRefEn_ && !(pdRefLooseN_++ % 5))
+			LOG(Xaga, Debug) << "XAGA-AF-PD-REF loose: pd "
+					<< pdRoi_.pd << " lag " << pdRoi_.lag
+					<< " r " << pdRoi_.corr << " roi "
+					<< pdRoi_.nroi << " err "
+					<< (disp - pdJumpRef_) << " ref "
+					<< pdJumpRef_ << " K " << gain << " cur "
+					<< af_.lensPosition();
+	}
+
+	/*
+	 * The window disparity alternates by ~0.08 px from frame to frame
+	 * (the sensor's two PD sub-exposures land on alternate frames), so a
+	 * single frame is useless for a controller: average pdAfAvg_ frames
+	 * first, which cancels the alternation.
+	 */
+	pdAfSum_ += disp;
+	if (++pdAfAvgCount_ < (pdRefAlways_ || pdJumpRaw_ ? 1u :
+			       pdJumpAggr_ ? pdJumpAggrAvg_ : pdAfAvg_))
+		return;
+
+	double avg = pdAfSum_ / pdAfAvgCount_;
+
+	pdAfSum_ = 0.0;
+	pdAfAvgCount_ = 0;
+
+	double err = avg - pdJumpRef_;
+
+	/* A recovery sweep owns the lens until it parks. */
+	if (pdRefEn_ && af_.state() == XagaAf::Scanning)
+		return;
+
+	/*
+	 * A jump just landed: score it, refine k from the error it removed,
+	 * and fall through to either the next jump or the in-focus state.
+	 */
+	if (pdJumpIters_ && pdDry_) {
+		/* The lens did not move, so the "result" tells us nothing about
+		 * k: just report the would-be jump and keep the reference. */
+		LOG(Xaga, Info) << "XAGA-AF-PD dry #" << pdJumpIters_
+				<< ": disp " << avg << " ref " << pdJumpRef_
+				<< " err " << err << " (lens fixed at "
+				<< af_.lensPosition() << ")";
+		pdJumpIters_ = 0;
+		return;
+	}
+	if (pdJumpIters_) {
+		double gained = pdJumpErr_ - err;
+
+		/* The reference path uses the EEPROM slope as a constant, so it
+		 * does not refine k from the result of the jump. */
+		if (!pdRefEn_ && std::fabs(gained) > 0.04 &&
+		    std::abs(pdJumpDac_) > 40) {
+			double k = std::fabs(static_cast<double>(pdJumpDac_) / gained);
+
+			/* Keep k within the range the EEPROM slope implies
+			 * (220..330 DAC/px): the raw estimate is corrupted by
+			 * the disparity wander and 1164/649 overshot badly. */
+			if (k > 80.0 && k < 600.0)
+				pdJumpK_ = std::copysign(k, pdJumpK_);
+		}
+
+		/*
+		 * The sign of d(disp)/d(dac) depends on the scene's depth layout
+		 * and on the sensor's PD orientation, so a jump that makes the
+		 * error worse means k has the wrong sign: flip it and say so.
+		 * In aggressive mode this makes the controller find the direction
+		 * by itself within two frames, which is what one wants when
+		 * watching the loop by eye.
+		 */
+		/*
+		 * pd's sign convention is fixed and known on the reference path
+		 * (pd falls as the lens moves to the far end), so a jump that
+		 * "looks worse" there is a fast-moving scene, not a wrong k:
+		 * flipping k would only wreck the loop.
+		 */
+		if (!pdRefEn_ && std::fabs(err) > std::fabs(pdJumpErr_) + 1e-3) {
+			if (++pdJumpWorse_ >= 2) {
+				pdJumpK_ = -pdJumpK_;
+				pdJumpWorse_ = 0;
+				LOG(Xaga, Info) << "XAGA-AF-PD k sign flipped to "
+						<< gain;
+			}
+		} else {
+			pdJumpWorse_ = 0;
+		}
+		LOG(Xaga, Info) << "XAGA-AF-PD jump " << pdJumpIters_ << " result:"
+				   " err " << err << " (was " << pdJumpErr_
+				<< ") lens " << af_.lensPosition()
+				<< " k " << gain;
+		pdJumpIters_ = 0;
+	}
+
+	/* In focus: the reference stays put, nothing to do. */
+	if (!pdRefAlways_ && !pdJumpAggr_ && !pdJumpRaw_ &&
+	    std::fabs(err) < pdJumpTrig_) {
+		if (pdJumpBad_) {
+			pdJumpBad_ = 0;
+			LOG(Xaga, Info) << "XAGA-AF-PD settled at lens "
+					<< af_.lensPosition() << " disp " << avg;
+		}
+		if (pdRefEn_)
+			LOG(Xaga, Debug) << "XAGA-AF-PD-REF hold: pd " << pdRoi_.pd
+					<< " lag " << pdRoi_.lag << " r "
+					<< pdRoi_.corr << " roi " << pdRoi_.nroi
+					<< " spread [" << pdRoi_.pdMin << ","
+					<< pdRoi_.pdMax << "] err " << err
+					<< " K " << gain << " cur "
+					<< af_.lensPosition();
+		pdJumpCount_ = 0;
+		return;
+	}
+
+	/*
+	 * Hand-held scenes make the window disparity wander by ~0.1 px per
+	 * 50 ms, the same order as the focus response, so one out-of-band
+	 * sample proves nothing: require a consistent error on three
+	 * consecutive averaged frames before moving, and never leave the
+	 * calibrated AF range.
+	 */
+	if (pdJumpAggr_ || pdJumpRaw_ || pdRefAlways_) {
+		/* jump every frame, no sign confirmation */
+	} else {
+		if (err * pdJumpSign_ < 0.0) {
+			pdJumpSign_ = err;
+			pdJumpBad_ = 0;
+			return;
+		}
+		pdJumpSign_ = err;
+		if (++pdJumpBad_ < 3)
+			return;
+		pdJumpBad_ = 0;
+	}
+
+	if (!pdRefAlways_ && !pdJumpAggr_ && !pdJumpRaw_ &&
+	    pdJumpCount_ >= pdJumpMax_) {
+		LOG(Xaga, Info) << "XAGA-AF-PD jump limit reached (err " << err
+				<< "), leaving lens at " << af_.lensPosition();
+		pdJumpCount_ = 0;
+		return;
+	}
+
+	/*
+	 * XAGA_AF_PD_REF: target = cur - round(K * pd), with pd taken relative
+	 * to the latched in-focus reference (the estimator's zero is a
+	 * per-module constant, so it is either latched, like the LSQ path, or
+	 * pinned with XAGA_AF_PD_REFVAL).  K is the EEPROM slope constant.
+	 */
+	const int wanted = af_.lensPosition() -
+			   static_cast<int>(std::lround(gain * err));
+	int dac = pdJumpRaw_ ? std::clamp(wanted, 0, 1023)
+			     : std::clamp(wanted, pdAfLo_, pdAfHi_);
+	const int clamp = dac > wanted ? -1 : dac < wanted ? 1 : 0;
+
+	if (std::abs(dac - af_.lensPosition()) <
+	    static_cast<int>(pdRefAlways_ ? 1 :
+			     (pdJumpAggr_ || pdJumpRaw_) ? 1 : pdJumpMin_)) {
+		/*
+		 * No move: either the lens is already where it should be, or an
+		 * AF limit is holding it back.  The latter is the freeze the
+		 * stuck detector exists for, so report it and let the detector
+		 * count.
+		 */
+		if (clamp && pdRefEn_)
+			LOG(Xaga, Info) << "XAGA-AF-PD-REF clamp: wanted "
+					<< wanted << " clamped to " << dac << " ("
+					<< (clamp < 0 ? "lo" : "hi") << "), err "
+					<< err << " pd " << pdRoi_.pd
+					<< " r " << pdRoi_.corr << " cur "
+					<< af_.lensPosition();
+		pdRefStuckTick(clamp);
+		return;
+	}
+	pdRefStuckN_ = 0;
+	pdRefSwept_ = false;
+
+	if (pdJumpStep_) {
+		int delta = dac - af_.lensPosition();
+
+		delta = std::clamp(delta, -static_cast<int>(pdJumpStep_),
+				   static_cast<int>(pdJumpStep_));
+		dac = af_.lensPosition() + delta;
+	}
+
+	pdJumpDac_ = dac - af_.lensPosition();
+	pdJumpErr_ = err;
+	pdJumpIters_ = ++pdJumpCount_;
+	pdApplyLens(dac, "jump");
+	pdJumpHold_ = (pdRefAlways_ || pdJumpRaw_) ? 0
+		    : pdJumpAggr_ ? pdJumpAggrHold_ : pdAfSettle_;
+	LOG(Xaga, Info) << "XAGA-AF-PD jump " << pdJumpIters_ << ": disp "
+			<< avg << " ref " << pdJumpRef_ << " err "
+			<< err << " -> lens " << dac
+			<< (clamp < 0 ? " (clamped lo)" :
+			    clamp > 0 ? " (clamped hi)" : "");
+	if (pdRefEn_)
+		LOG(Xaga, Info) << "XAGA-AF-PD-REF pd " << pdRoi_.pd
+				<< " lag " << pdRoi_.lag << " r " << pdRoi_.corr
+				<< " roi " << pdRoi_.nroi << " spread ["
+				<< pdRoi_.pdMin << "," << pdRoi_.pdMax << "]"
+				<< " err " << err << " K " << gain
+				<< " target " << dac << " cur "
+				<< af_.lensPosition()
+				<< (clamp < 0 ? " (clamped lo)" :
+				    clamp > 0 ? " (clamped hi)" : "");
+}
+
+void XagaCameraData::pdAfTick()
+{
+	if (!pdAf_)
+		return;
+
+	if (pdJump_)
+		return pdJumpTick();
+
+	const bool ok = pdJumpRaw_ ? pdWin_.n > 0
+				   : (pdWin_.n >= pdAfMinN_ &&
+				      pdWin_.corr >= pdAfMinCorr_);
+
+	if (pdAfState_ == PdAfIdle) {
+		if (!pdWin_.n) {
+			if (!pdAfWarned_) {
+				pdAfWarned_ = true;
+				LOG(Xaga, Info) << "PD-only AF is waiting for PD frames;"
+						   " use the 1440p60 + PD mode";
+			}
+			return;
+		}
+
+		pdAfPhase_ = 0;
+		pdAfPlan_.clear();
+		for (unsigned int i = 0; i < pdAfCoarse_; i++)
+			pdAfPlan_.push_back(pdAfLo_ + static_cast<int>(i) *
+							      (pdAfHi_ - pdAfLo_) /
+						      static_cast<int>(pdAfCoarse_ - 1));
+		pdAfIdx_ = 0;
+		pdAfBestDisp_ = 0.0;
+		pdAfBestLens_ = pdAfPlan_[0];
+		pdAfMiss_ = 0;
+		pdApplyLens(pdAfPlan_[0], "scan probe 0");
+		pdAfHold_ = pdAfSettle_;
+		pdAfState_ = PdAfScan;
+		LOG(Xaga, Info) << "XAGA-AF-PD scan " << pdAfLo_ << ".." << pdAfHi_
+				<< " x" << pdAfCoarse_;
+		return;
+	}
+
+	if (pdAfState_ == PdAfScan) {
+		if (pdAfHold_) {
+			pdAfHold_--;
+			if (!pdAfHold_) {
+				pdAfSum_ = 0.0;
+				pdAfAvgCount_ = 0;
+			}
+			return;
+		}
+		if (!ok)
+			return;
+
+		/*
+		 * One estimate per frame is noisy (a few hundredths of a pixel
+		 * at corr ~0.99), and the whole PD scan rests on differences of
+		 * that size: average a few frames per probe.
+		 */
+		pdAfSum_ += pdWin_.disparity;
+		if (++pdAfAvgCount_ < pdAfAvg_)
+			return;
+
+		double d = pdAfSum_ / pdAfAvgCount_;
+		int lens = af_.lensPosition();
+
+		if (d > pdAfBestDisp_) {
+			pdAfBestDisp_ = d;
+			pdAfBestLens_ = lens;
+		}
+		LOG(Xaga, Info) << "XAGA-AF-PD probe " << pdAfIdx_ << " lens "
+				<< lens << " disp " << d << " corr " << pdWin_.corr
+				<< " n " << pdWin_.n << " sharp " << pdSharp_;
+
+		if (++pdAfIdx_ < pdAfPlan_.size()) {
+			pdApplyLens(pdAfPlan_[pdAfIdx_], "scan probe");
+			pdAfHold_ = pdAfSettle_;
+			return;
+		}
+
+		if (pdAfPhase_ == 0) {
+			int span = (pdAfHi_ - pdAfLo_) /
+				   static_cast<int>(pdAfCoarse_ - 1);
+			int lo = std::clamp(pdAfBestLens_ - span, pdAfLo_, pdAfHi_);
+			int hi = std::clamp(pdAfBestLens_ + span, pdAfLo_, pdAfHi_);
+
+			pdAfPlan_.clear();
+			for (unsigned int i = 0; i < pdAfFine_; i++)
+				pdAfPlan_.push_back(lo + static_cast<int>(i) *
+								 (hi - lo) /
+							 static_cast<int>(pdAfFine_ - 1));
+			pdAfIdx_ = 0;
+			pdAfPhase_ = 1;
+			pdApplyLens(pdAfPlan_[0], "scan probe fine");
+			pdAfHold_ = pdAfSettle_;
+			return;
+		}
+
+		pdApplyLens(pdAfBestLens_, "scan lock");
+		pdAfMiss_ = 0;
+		pdAfState_ = PdAfTrack;
+		LOG(Xaga, Info) << "XAGA-AF-PD locked lens " << pdAfBestLens_
+				<< " disp " << pdAfBestDisp_;
+		return;
+	}
+
+	/* PdAfTrack */
+	if (!ok)
+		return;
+
+	if (pdWin_.disparity > pdAfBestDisp_) {
+		pdAfBestDisp_ = pdWin_.disparity;
+		pdAfBestLens_ = af_.lensPosition();
+		pdAfMiss_ = 0;
+		return;
+	}
+
+	if (pdWin_.disparity < pdAfBestDisp_ * pdAfTrig_) {
+		if (++pdAfMiss_ >= 3) {
+			LOG(Xaga, Info) << "XAGA-AF-PD lost lock (disp "
+					<< pdWin_.disparity << " best "
+					<< pdAfBestDisp_ << "), rescan";
+			pdAfMiss_ = 0;
+			pdAfState_ = PdAfIdle;
+		}
+	} else {
+		pdAfMiss_ = 0;
+	}
+}
+
+/* ------------------------------------------------------------------------- */
 /* Configuration                                                             */
 /* ------------------------------------------------------------------------- */
 
@@ -1396,7 +3579,7 @@ CameraConfiguration::Status XagaCameraConfiguration::validate()
 	if (config_.empty())
 		return Invalid;
 
-	if (config_.size() > 1) {
+	if (config_.size() > 1 && !data_->info_->pd) {
 		config_.resize(1);
 		status = Adjusted;
 	}
@@ -1455,6 +3638,32 @@ CameraConfiguration::Status XagaCameraConfiguration::validate()
 		cfg.frameSize = format.planes[0].size;
 	}
 
+	/*
+	 * PDAF sub-aperture streams: always the second and third configuration
+	 * of a PD camera, R16 at half the PD width (value0/value1 of every PD
+	 * pair, i.e. the left and right sub-apertures).
+	 */
+	if (data_->info_->pd) {
+		for (unsigned int i = 1; i < config_.size() && i < 3; i++) {
+			StreamConfiguration &pd = config_[i];
+
+			if (pd.pixelFormat != formats::R16) {
+				pd.pixelFormat = formats::R16;
+				status = Adjusted;
+			}
+
+			Size size = data_->pdStreamSize();
+			if (pd.size != size) {
+				pd.size = size;
+				status = Adjusted;
+			}
+
+			pd.bufferCount = kBufferCount;
+			pd.stride = pd.size.width * 2;
+			pd.frameSize = pd.stride * pd.size.height;
+		}
+	}
+
 	return status;
 }
 
@@ -1487,6 +3696,37 @@ PipelineHandlerXaga::generateConfiguration(Camera *camera, Span<const StreamRole
 	cfg.bufferCount = kBufferCount;
 
 	config->addConfiguration(cfg);
+
+	/*
+	 * The PDAF camera always exposes two extra streams: the left and the
+	 * right sub-aperture image of the CAMSV pipe.  They are not roles the
+	 * application asks for - they come for free with this camera, and the
+	 * pipeline fills them from every PD frame.
+	 */
+	/*
+	 * The PDAF camera exposes two extra streams: the left and the right
+	 * sub-aperture image of the CAMSV pipe.  They are offered only when the
+	 * application asks for more than one stream (e.g. `cam -s role=viewfinder
+	 * -s role=raw -s role=raw`), because libcamera requires the returned
+	 * configuration to match the requested role count.
+	 */
+	if (data->info_->pd && roles.size() > 1) {
+		Size pdSize = data->pdStreamSize();
+		std::map<PixelFormat, std::vector<SizeRange>> pdFormats{
+			{ formats::R16, { SizeRange(pdSize, pdSize, 2, 2) } },
+		};
+		unsigned int extra = std::min<unsigned int>(roles.size() - 1, 2);
+
+		for (unsigned int i = 0; i < extra; i++) {
+			StreamConfiguration pdConfig((StreamFormats(pdFormats)));
+
+			pdConfig.pixelFormat = formats::R16;
+			pdConfig.size = pdSize;
+			pdConfig.bufferCount = kBufferCount;
+			config->addConfiguration(pdConfig);
+		}
+	}
+
 	config->validate();
 
 	return config;
@@ -1516,6 +3756,12 @@ int PipelineHandlerXaga::configure(Camera *camera, CameraConfiguration *config)
 				statsBufferReady(i, buffer);
 			});
 		}
+		if (data->pdVideo_)
+			data->pdVideo_->bufferReady.connect(this, [this](FrameBuffer *buffer) {
+				XagaCameraData *d = data_;
+				if (d)
+					d->handlePdBuffer(buffer);
+			});
 	}
 
 	ret = data->setupLinks();
@@ -1561,7 +3807,29 @@ int PipelineHandlerXaga::configure(Camera *camera, CameraConfiguration *config)
 			      data->info_->scenario == 7 ? 60 : 30);
 	data->a3a_.setSensorTiming(data->frameLength(), data->lineTimeNs());
 	data->af_.configure(cfg.size.width, cfg.size.height, data->info_->af);
+	data->af_.setPdRef(data->pdRefEn_);
 	data->af_.setSwMeter(!getenv("XAGA_AF_HW"));
+
+	if (data->pdAf_) {
+		/* One fixed centre window, no tap-to-focus. */
+		const Rectangle &c = kSensorCrop;
+		unsigned int w = c.width * data->pdAfWinPct_ / 100;
+		unsigned int h = c.height * data->pdAfWinPct_ / 100;
+		Rectangle win{ c.x + (c.width - w) / 2, c.y + (c.height - h) / 2,
+			       w, h };
+
+		/* Scan mode owns the lens; jump mode lets the contrast engine
+		 * do the initial acquisition and then takes over. */
+		if (!data->pdJump_ || data->pdDry_)
+			data->af_.setMode(0);
+		data->af_.setWindow(true, win.x, win.y, win.width, win.height);
+		data->afSensorX_ = win.x;
+		data->afSensorY_ = win.y;
+		data->afSensorW_ = win.width;
+		data->afSensorH_ = win.height;
+		LOG(Xaga, Info) << "PD-only AF: centre window " << win
+				<< ", contrast AF disabled";
+	}
 
 	LOG(Xaga, Info) << "Capture: NV12 " << cfg.size << " stride " << cfg.stride
 			<< " frame " << cfg.frameSize;
@@ -1571,6 +3839,44 @@ int PipelineHandlerXaga::configure(Camera *camera, CameraConfiguration *config)
 		return ret;
 
 	cfg.setStream(&data->stream_);
+
+	if (data->info_->pd) {
+		ret = data->setupPd();
+		if (ret)
+			return ret;
+
+		ret = data->configurePd(cfg);
+		if (ret)
+			return ret;
+
+		for (unsigned int i = 1; i < config->size() && i < 3; i++) {
+			StreamConfiguration &pd = config->at(i);
+
+			data->pdActive_ = true;
+			pd.size = data->pdStreamSize();
+			pd.stride = pd.size.width * 2;
+			pd.frameSize = pd.stride * pd.size.height;
+			pd.setStream(i == 1 ? &data->pdLStream_ : &data->pdRStream_);
+		}
+
+		/*
+		 * Applications that stream a single viewfinder (plasma-camera,
+		 * most V4L2-style users) never ask for the L/R streams, but the
+		 * PD pipe is what feeds AF.  Run it anyway with its own
+		 * request-less buffers and expose nothing: frames are consumed
+		 * by handlePdBuffer() for the disparity and are not completed
+		 * into any request (pdQueue_ stays empty in that mode).
+		 */
+		if (!data->pdActive_) {
+			data->pdActive_ = true;
+			LOG(Xaga, Info) << "PDAF pipe streamed internally"
+					   " (single-stream configuration)";
+		}
+
+		LOG(Xaga, Info) << "PDAF: " << kPdWidth << "x" << data->pdHeight_
+				<< " stride " << data->pdStride_
+				<< ", L/R " << data->pdStreamSize();
+	}
 
 	return 0;
 }
@@ -1681,9 +3987,29 @@ int PipelineHandlerXaga::start(Camera *camera, const ControlList *controls)
 				<< "), continuing (non-fatal)";
 
 
+	/*
+	 * The PD pool (dma-bufs + REQBUFS on the sv node) has to exist before
+	 * the ctx's stream-on, which the raw node triggers.
+	 */
+	if (data->info_->pd && data->pdActive_) {
+		ret = data->preparePd();
+		if (ret)
+			goto err_release;
+	}
+
 	ret = data->streamOn();
 	if (ret)
 		goto err_release;
+
+	/*
+	 * The sv pipe is armed by the ctx's stream-on above; its own stream-on
+	 * only has to bring the vb2 queue up.
+	 */
+	if (data->info_->pd && data->pdActive_) {
+		ret = data->startPd();
+		if (ret)
+			goto err_release;
+	}
 
 	/* The sensor's stream-on init wipes an earlier exposure set. */
 	data->sensorApplyDefault();
@@ -1712,6 +4038,11 @@ err:
 void PipelineHandlerXaga::stopDevice(Camera *camera)
 {
 	XagaCameraData *data = cameraData(camera);
+
+	/* Leave the shared ctx before the raw pipe tears it down. */
+	if (data->info_->pd)
+		data->stopPd();
+	data->pdActive_ = false;
 
 	data->streamOff();
 	data->sensorPowerOff();
@@ -1745,6 +4076,10 @@ int PipelineHandlerXaga::queueRequestDevice(Camera *camera, Request *request)
 		LOG(Xaga, Error) << "Request queued while the camera is not streaming";
 		return -EINVAL;
 	}
+
+	/* PDAF sub-aperture buffers are filled when the CAMSV frame lands. */
+	if (data->info_->pd && data->pdActive_)
+		data->queuePdFrame(request);
 
 	v4l2Request = data->acquireRequest();
 	if (!v4l2Request) {
@@ -1840,6 +4175,16 @@ int PipelineHandlerXaga::queueRequestDevice(Camera *camera, Request *request)
 		}
 	}
 
+	if (data->info_->pd && data->pdActive_ && data->pdStreaming_) {
+		ret = data->pdVideo_->queueBuffer(data->pdBufs_[index].buffer.get(),
+						  v4l2Request);
+		if (ret) {
+			LOG(Xaga, Error) << "Failed to queue PD buffer: " << ret;
+			data->releaseRequest(v4l2Request);
+			return ret;
+		}
+	}
+
 	ret = v4l2Request->queue();
 	if (ret) {
 		LOG(Xaga, Error) << "Failed to queue media request: " << ret;
@@ -1866,11 +4211,20 @@ void PipelineHandlerXaga::captureBufferReady(FrameBuffer *buffer)
 		Request *request = buffer->request();
 
 		if (request) {
-			completeBuffer(request, buffer);
-			completeRequest(request);
+			if (completeBuffer(request, buffer))
+				completeRequest(request);
 		}
 		return;
 	}
+
+	/*
+	 * A request's PDAF buffers must never be left pending: complete them
+	 * from the latest PD frame if the CAMSV frame that should have filled
+	 * them did not arrive.  (libcamera stops draining the application's
+	 * queue at the first incomplete request.)
+	 */
+	if (data->pdActive_)
+		data->completePdPair(request, true);
 
 	if (getenv("XAGA_FRAME_LOG"))
 		LOG(Xaga, Info) << "capture seq " << buffer->metadata().sequence
@@ -2070,8 +4424,13 @@ void PipelineHandlerXaga::captureBufferReady(FrameBuffer *buffer)
 	request->_d()->metadata().set(controls::FocusFoM,
 				      static_cast<int32_t>(data->a3a_.swSharpness() * 10000.0));
 
-	completeBuffer(request, buffer);
-	completeRequest(request);
+	/*
+	 * The request may also carry the two PDAF sub-aperture buffers, which
+	 * complete later (from the CAMSV frame).  Only finish the request once
+	 * every buffer it holds is done.
+	 */
+	if (completeBuffer(request, buffer))
+		completeRequest(request);
 }
 
 void PipelineHandlerXaga::statsBufferReady(unsigned int index, FrameBuffer *buffer)
@@ -2106,8 +4465,25 @@ void PipelineHandlerXaga::statsBufferReady(unsigned int index, FrameBuffer *buff
 	 */
 	p = static_cast<const unsigned char *>(mem->va);
 	length = mem->len;
-	for (size_t i = 0; i < length; i++)
-		nonzero += p[i] ? 1 : 0;
+
+	if (index == 0) {
+		struct timespec ts = {};
+
+		clock_gettime(CLOCK_MONOTONIC, &ts);
+		data->mainStampNs_ = ts.tv_sec * 1000000000LL + ts.tv_nsec;
+		data->statsFrames_++;
+		data->mainRateTick(data->mainStampNs_);
+	}
+
+	/*
+	 * The nonzero scan walks the whole payload (1.5 MB per frame across
+	 * the three nodes), so keep it for the first frames only: it answers
+	 * "did the DMAs run at all", and nothing else.
+	 */
+	if (logged < 8 * kStatsNodes) {
+		for (size_t i = 0; i < length; i++)
+			nonzero += p[i] ? 1 : 0;
+	}
 
 	if (logged < 8 * kStatsNodes) {
 		LOG(Xaga, Info) << "statistics " << index << " buf " << slot
@@ -2168,6 +4544,11 @@ bool PipelineHandlerXaga::match(DeviceEnumerator *enumerator)
 			std::make_unique<XagaCameraData>(this, media, &info);
 
 		std::set<Stream *> streams{ &data->stream_ };
+
+		if (info.pd) {
+			streams.insert(&data->pdLStream_);
+			streams.insert(&data->pdRStream_);
+		}
 
 		std::shared_ptr<Camera> camera =
 			Camera::create(std::move(data), "xaga:" + std::to_string(index++),

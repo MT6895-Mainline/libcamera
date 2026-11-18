@@ -37,6 +37,12 @@ public:
 
 	void setMode(int mode);
 	void trigger();
+	/*
+	 * XAGA_AF_PD_REF: the PD loop owns the lens and its reference is an
+	 * absolute constant, so a contrast sweep would move the lens behind its
+	 * back.  Distinct from pdOnly_ so the PD scan mode keeps its meaning.
+	 */
+	void setPdRef(bool on);
 	void cancel();
 	void setWindow(bool valid, int x, int y, unsigned int w, unsigned int h);
 	void setManualLens(int pos);
@@ -76,6 +82,13 @@ private:
 	int state_ = Idle;
 	int lens_ = 512;
 
+	/*
+	 * XAGA_AF_PD=1: the pipeline drives the lens from PDAF, so this engine
+	 * must stay out of the way - no contrast sweep, and AfMode from the
+	 * application may not restart one (mode 0 only).
+	 */
+	bool pdOnly_ = false;
+	bool pdRef_ = false;
 	bool swMeter_ = true;
 	bool winChanged_ = false;
 	bool windowValid_ = false;
@@ -117,6 +130,18 @@ private:
 	int parkPos_ = 512;
 	int sweepFrames_ = 0;
 	int monitor_ = 0;
+
+	/*
+	 * XAGA_AF_RAMP=<start>:<step>:<every> pins AF and walks the VCM by
+	 * itself while the stream runs, so a PDAF lens sweep needs one camera
+	 * session instead of one per position.  Each step is logged with the
+	 * frame counter, next to the PD offset log lines.
+	 */
+	bool rampActive_ = false;
+	int rampPos_ = 0;
+	int rampStep_ = 0;
+	unsigned int rampEvery_ = 0;
+	unsigned int rampCount_ = 0;
 };
 
 } /* namespace libcamera */
