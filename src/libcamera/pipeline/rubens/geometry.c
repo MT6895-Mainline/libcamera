@@ -141,6 +141,34 @@ int rubens_append(struct cq *cq, unsigned int reg,
 		return cq_append(cq, reg, words, n, flags);
 	}
 
+	/* Per-sensor OBC (black-level) offset from Rubens ISP_param.db obcofst.
+	 * DB stores Q2 22-bit signed (-256 = -64.0, GC02M1 -257 = -64.25);
+	 * hardware block 0x31040 words[46..49] store Q12 32-bit signed (<< 10). */
+	if (base == 0x31040 && n >= 50 && n <= sizeof(words) / sizeof(words[0])) {
+		uint32_t obc = (w == 1600 && h == 1200) ? 0xfffbfc00u : 0xfffc0000u;
+
+		memcpy(words, src, n * sizeof(*words));
+		words[46] = obc;
+		words[47] = obc;
+		words[48] = obc;
+		words[49] = obc;
+		return cq_append(cq, reg, words, n, flags);
+	}
+
+	/* Per-sensor DM (demosaic) block from Rubens ISP_param.db.
+	 * Preserve upper control bits of words[0] and the two reserved words [13..14]. */
+	if (base == 0x50400 && n == 23) {
+		const uint32_t *dm = rubens_sensor_dm(w, h);
+
+		if (dm) {
+			memcpy(words, src, n * sizeof(*words));
+			words[0] = (src[0] & 0xff000000u) | (dm[0] & 0x00ffffffu);
+			memcpy(words + 1, dm + 1, sizeof(uint32_t) * 12);
+			memcpy(words + 15, dm + 13, sizeof(uint32_t) * 8);
+			return cq_append(cq, reg, words, n, flags);
+		}
+	}
+
 	const int sony = w == 4000 || w == 2592;
 	const int scaler = base == 0x52540 || base == 0x525c0;
 	if (!sony && (!scaler || (frame->width == w && frame->height == h)))

@@ -62,7 +62,9 @@ private:
 	double measure(const uint8_t *y, unsigned int stride, const Rectangle &region);
 	void balance(const uint8_t *nv12, unsigned int stride, const Size &size);
 
+	double pdafSlopeAt(const Rectangle &window) const;
 	Rectangle window_;
+	Size sensorSize_;
 	std::string lensDevice_;
 	UniqueFD lens_;
 	int near_ = 0;
@@ -74,6 +76,9 @@ private:
 	int dac_ = 512;
 	int target_ = 512;
 	double lag_ = 0;
+	double pdafSlope_ = 0;
+	double pdafGrid_[64]{};
+	bool pdafGridValid_ = false;
 	unsigned int stable_ = 0;
 	unsigned int defocus_ = 0;
 	bool guided_ = false;

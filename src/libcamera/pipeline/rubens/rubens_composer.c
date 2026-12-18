@@ -39,6 +39,109 @@
 #include "fho_template.h"
 #include "isp.h"
 #include "xaga_meta_blob.h"
+#include "rubens_tuning.h"
+
+const uint32_t *rubens_sensor_dm(unsigned int w, unsigned int h)
+{
+	unsigned int i;
+
+	for (i = 0; i < sizeof(rubens_tuning_table) / sizeof(rubens_tuning_table[0]); i++) {
+		if (rubens_tuning_table[i].width == w && rubens_tuning_table[i].height == h)
+			return rubens_tuning_table[i].dm;
+	}
+	return NULL;
+}
+
+static uint32_t rubens_pack_s13_pair(int32_t lo, int32_t hi)
+{
+	return ((uint32_t)(lo & 0x1fff)) | (((uint32_t)(hi & 0x1fff)) << 16);
+}
+
+static unsigned int rubens_apply_tuning(uint8_t *meta, uint8_t *wb_lsci,
+					int *last_lsc_idx,
+					unsigned int w, unsigned int h,
+					unsigned int red, unsigned int blue)
+{
+	const struct rubens_sensor_tuning *t = NULL;
+	unsigned int i, lo = 0, hi = 0, lsc_idx = 2;
+	double rb, r0, r1, frac = 0.0;
+	int32_t m[9];
+	uint32_t packed[6];
+
+	for (i = 0; i < sizeof(rubens_tuning_table) / sizeof(rubens_tuning_table[0]); i++) {
+		if (rubens_tuning_table[i].width == w && rubens_tuning_table[i].height == h) {
+			t = &rubens_tuning_table[i];
+			break;
+		}
+	}
+	if (!t)
+		return lsc_idx;
+
+	if (red && blue) {
+		rb = (double)red / (double)blue;
+		for (i = 0; i < RUBENS_CCM_CT_NUM - 1; i++) {
+			r0 = (double)t->ccm[i].rgain / (double)t->ccm[i].bgain;
+			r1 = (double)t->ccm[i + 1].rgain / (double)t->ccm[i + 1].bgain;
+			if (rb <= r0) {
+				lo = hi = i;
+				frac = 0.0;
+				break;
+			}
+			if (rb <= r1 && r1 > r0) {
+				lo = i;
+				hi = i + 1;
+				frac = (rb - r0) / (r1 - r0);
+				break;
+			}
+			lo = hi = i + 1;
+			frac = 0.0;
+		}
+	} else {
+		lo = hi = 2;
+	}
+
+	/* Interpolate CCM in Q9 and re-normalise each row sum to exactly 512. */
+	for (i = 0; i < 9; i++) {
+		double v = t->ccm[lo].m[i] * (1.0 - frac) + t->ccm[hi].m[i] * frac;
+		m[i] = (int32_t)(v >= 0.0 ? v + 0.5 : v - 0.5);
+	}
+	m[0] += 512 - (m[0] + m[1] + m[2]);
+	m[4] += 512 - (m[3] + m[4] + m[5]);
+	m[8] += 512 - (m[6] + m[7] + m[8]);
+
+	packed[0] = rubens_pack_s13_pair(m[0], m[1]);
+	packed[1] = (uint32_t)(m[2] & 0x1fff);
+	packed[2] = rubens_pack_s13_pair(m[3], m[4]);
+	packed[3] = (uint32_t)(m[5] & 0x1fff);
+	packed[4] = rubens_pack_s13_pair(m[6], m[7]);
+	packed[5] = (uint32_t)(m[8] & 0x1fff);
+
+	/* Map 5-point CCM position (0..4) to the 4-slot LSCI table (0..3). */
+	{
+		double pos = (double)lo + frac;
+		double scaled = pos * ((double)(RUBENS_LSC_CT_NUM - 1) /
+				       (double)(RUBENS_CCM_CT_NUM - 1));
+		int idx = (int)(scaled + 0.5);
+		if (idx < 0)
+			idx = 0;
+		else if (idx >= (int)RUBENS_LSC_CT_NUM)
+			idx = (int)RUBENS_LSC_CT_NUM - 1;
+		lsc_idx = (unsigned int)idx;
+	}
+
+	memcpy(meta + RUBENS_LSCI_OFFSET, t->lsci[lsc_idx], RUBENS_LSCI_SIZE);
+	if (wb_lsci && (!last_lsc_idx || *last_lsc_idx != (int)lsc_idx)) {
+		memcpy(wb_lsci, t->lsci[lsc_idx], RUBENS_LSCI_SIZE);
+		if (last_lsc_idx)
+			*last_lsc_idx = (int)lsc_idx;
+	}
+	memcpy(meta + RUBENS_CCM_R1_OFF, packed, sizeof(packed));
+	memcpy(meta + RUBENS_CCM_R2_OFF, packed, sizeof(packed));
+	/* Patch DM (demosaic) meta copy: [0..12] = dm[0..12], [14..22] = dm[13..21]. */
+	memcpy(meta + RUBENS_DM_OFF, t->dm, sizeof(uint32_t) * 13);
+	memcpy(meta + RUBENS_DM_OFF + sizeof(uint32_t) * 14, t->dm + 13, sizeof(uint32_t) * 9);
+	return lsc_idx;
+}
 
 #define IOCTL_MASTER_INIT	0xc0046301u
 #define IOCTL_MASTER_READ	0xc0286302u
@@ -69,6 +172,7 @@ struct session {
 	void *mb_va;
 	unsigned int frame_no;
 	unsigned int seq;
+	int last_lsc_idx;
 };
 
 static unsigned g_sensor_w, g_sensor_h;
@@ -557,6 +661,12 @@ static int compose_frame(struct session *s, const uint8_t *fp,
 	/* The kernel clears the metadata buffer after the first frame.
 	 * Restore the statistics, lens shading and colour tables before DMA. */
 	memcpy((void *)(uintptr_t)meta, kXagaMetaBlob, kXagaMetaBlobSize);
+	if (!s->frame_no)
+		s->last_lsc_idx = -1;
+	rubens_apply_tuning((uint8_t *)(uintptr_t)meta,
+			    (uint8_t *)wbv + 0x2000 + (RUBENS_LSCI_OFFSET - 0x10000),
+			    &s->last_lsc_idx,
+			    g_sensor_w, g_sensor_h, settings.red, settings.blue);
 	patch_afo_header(fp, fplen, meta);
 	if (!s->frame_no)
 		memcpy((uint8_t *)wbv + 0x2000, (const uint8_t *)meta + 0x10000, 0xb700);

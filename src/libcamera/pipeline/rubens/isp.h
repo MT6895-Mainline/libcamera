@@ -25,6 +25,8 @@ int rubens_append(struct cq *cq, unsigned int reg, const uint32_t *src,
 		  unsigned int n, unsigned int flags, unsigned int w, unsigned int h,
 		  const struct rubens_frame *frame);
 
+const uint32_t *rubens_sensor_dm(unsigned int w, unsigned int h);
+
 #ifdef __cplusplus
 }
 #endif

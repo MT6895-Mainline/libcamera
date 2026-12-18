@@ -3,8 +3,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <fcntl.h>
 #include <fstream>
+#include <vector>
 #include <linux/media.h>
 #include <linux/videodev2.h>
 #include <sys/ioctl.h>
@@ -45,6 +47,18 @@ std::string lensFor(MediaDevice *media, const MediaEntity *sensor)
 void RubensControls::describe(MediaDevice *media, unsigned int sensor, const Size &size,
 			      bool motor, ControlInfoMap::Map &map)
 {
+	/* Per-sensor neutral WB baseline from Rubens ISP_param.db entry[0] ct2. */
+	static constexpr double rubensWbFactory[4][2] = {
+		{ 742., 1252. }, /* IMX582 */
+		{ 813., 1243. }, /* IMX596 */
+		{ 791., 1055. }, /* GC02M1 */
+		{ 842., 1036. }, /* S5K4H7 */
+	};
+	if (sensor < 4) {
+		factory_[0] = rubensWbFactory[sensor][0];
+		factory_[1] = rubensWbFactory[sensor][1];
+	}
+	sensorSize_ = size;
 	/* The two Sony modules show a larger residual warm cast. Keep
 	 * the narrower neutral range on Macro and Ultra Wide. */
 	neutralRadius_ = sensor < 2 ? 0.14 : 0.10;
@@ -91,7 +105,48 @@ void RubensControls::describe(MediaDevice *media, unsigned int sensor, const Siz
 	map[&controls::AfPause] = ControlInfo(controls::AfPauseValues);
 	map[&controls::AfWindows] = ControlInfo(Rectangle{}, Rectangle(size), Span<const Rectangle, 1>{ { Rectangle{} } });
 	map[&controls::LensPosition] = ControlInfo(minD_, maxD_, std::clamp(2.f, minD_, maxD_));
-	LOG(Rubens, Info) << "Main lens " << lensDevice_ << " calibrated " << far_ << ".." << near_;
+
+	/* Load per-unit PDAF PD02 8x8 DCC grid from EEPROM sysfs if present. */
+	pdafSlope_ = 0;
+	pdafGridValid_ = false;
+	std::ifstream pd(prefix + "pdaf", std::ios::binary);
+	if (pd) {
+		std::vector<uint8_t> buf((std::istreambuf_iterator<char>(pd)),
+					 std::istreambuf_iterator<char>());
+		const char magic[] = "PD02";
+		auto it = std::search(buf.begin(), buf.end(), magic, magic + 4);
+		if (it != buf.end()) {
+			size_t pos = static_cast<size_t>(it - buf.begin());
+			if (pos + 16 + 64 * 2 <= buf.size()) {
+				uint8_t gx = buf[pos + 12];
+				uint8_t gy = buf[pos + 13];
+				if (gx == 8 && gy == 8) {
+					auto u16le = [&](size_t idx) -> uint16_t {
+						size_t o = pos + 16 + idx * 2;
+						return uint16_t(buf[o] | (buf[o + 1] << 8));
+					};
+					double fallback = (near_ - far_) / 2.0;
+					bool ok = true;
+					for (size_t i = 0; i < 64; ++i) {
+						double s = u16le(i) / 64.0;
+						if (s < fallback * 0.4 || s > fallback * 2.5) {
+							ok = false;
+							break;
+						}
+						pdafGrid_[i] = s;
+					}
+					if (ok) {
+						pdafGridValid_ = true;
+						pdafSlope_ = (pdafGrid_[27] + pdafGrid_[28] +
+							      pdafGrid_[35] + pdafGrid_[36]) / 4.0;
+					}
+				}
+			}
+		}
+	}
+	LOG(Rubens, Info) << "Main lens " << lensDevice_ << " calibrated " << far_ << ".." << near_
+			  << " pdaf_center_slope=" << (pdafSlope_ > 0 ? pdafSlope_ : (near_ - far_) / 2.0)
+			  << (pdafGridValid_ ? " (8x8 DCC)" : " (fallback)");
 }
 
 void RubensControls::start()
@@ -183,12 +238,33 @@ void RubensControls::phase(std::optional<double> lag)
 	}
 }
 
+double RubensControls::pdafSlopeAt(const Rectangle &window) const
+{
+	double fallback = (near_ - far_) / 2.0;
+	if (!pdafGridValid_)
+		return pdafSlope_ > 0 ? pdafSlope_ : fallback;
+	if (!sensorSize_.width || !sensorSize_.height || !window.width || !window.height)
+		return pdafSlope_;
+
+	double nx = (window.x + window.width * 0.5) / sensorSize_.width;
+	double ny = (window.y + window.height * 0.5) / sensorSize_.height;
+	double gx = std::clamp(nx * 7.0, 0.0, 7.0);
+	double gy = std::clamp(ny * 7.0, 0.0, 7.0);
+	int x0 = int(gx), y0 = int(gy);
+	int x1 = std::min(x0 + 1, 7), y1 = std::min(y0 + 1, 7);
+	double fx = gx - x0, fy = gy - y0;
+	double top = pdafGrid_[y0 * 8 + x0] * (1.0 - fx) + pdafGrid_[y0 * 8 + x1] * fx;
+	double bot = pdafGrid_[y1 * 8 + x0] * (1.0 - fx) + pdafGrid_[y1 * 8 + x1] * fx;
+	return top * (1.0 - fy) + bot * fy;
+}
+
 int RubensControls::estimate() const
 {
 	/* IMX582 has one pixel of structural offset in an eight-pixel
-	 * pitch. A focus sweep measured about two samples of displacement
-	 * across the EEPROM limits. Treat this as a starting point only. */
-	double delta = (lag_ + 1. / 8.) * (near_ - far_) / 2;
+	 * pitch. Bilinearly sample the unit EEPROM PD02 8x8 DCC grid at
+	 * the active AF window center when available. */
+	double slope = pdafSlopeAt(window_);
+	double delta = (lag_ + 1. / 8.) * slope;
 	return std::clamp(dac_ - int(std::lround(delta)), far_, near_);
 }
 
