@@ -219,7 +219,7 @@ void RubensControls::start()
 	dac_ = ioctl(lens_.get(), VIDIOC_G_CTRL, &pos) ? query.default_value : pos.value;
 	dac_ = std::clamp(dac_, far_, near_);
 	move(far_ + (near_ - far_) / 5);
-	warmup_ = 18;
+	warmup_ = 10;
 	trigger();
 }
 
@@ -347,21 +347,34 @@ void RubensControls::beginScan(bool allowPhase)
 	worst_ = 1e9;
 	peak_ = dac_;
 	plan_.clear();
+	bool centreFirst = false;
 	if (guided_) {
 		const int centre = estimate();
 		const int step = std::max(1, (near_ - far_) / 24);
-		for (int i = -2; i <= 2; ++i) {
+		const int span = stable_ >= 3 ? 1 : 2;
+		for (int i = -span; i <= span; ++i) {
 			int pos = std::clamp(centre + i * step, far_, near_);
 			if (plan_.empty() || plan_.back() != pos)
 				plan_.push_back(pos);
 		}
+		/* When already near the predicted centre, sample it first
+		 * instead of detouring to an outer endpoint. */
+		if (plan_.size() >= 3 && std::abs(dac_ - centre) <= step / 2) {
+			auto it = std::min_element(plan_.begin(), plan_.end(),
+						   [this](int a, int b) {
+							   return std::abs(a - dac_) < std::abs(b - dac_);
+						   });
+			std::iter_swap(plan_.begin(), it);
+			centreFirst = true;
+		}
 		LOG(Rubens, Info) << "PDAF guide lag=" << lag_ << " from=" << dac_
-				   << " target=" << centre;
+				   << " target=" << centre << " pts=" << plan_.size();
 	} else {
 		for (int i = 0; i <= 6; ++i)
 			plan_.push_back(far_ + i * (near_ - far_) / 6);
 	}
-	if (std::abs(dac_ - plan_.back()) < std::abs(dac_ - plan_.front()))
+	if (!centreFirst &&
+	    std::abs(dac_ - plan_.back()) < std::abs(dac_ - plan_.front()))
 		std::reverse(plan_.begin(), plan_.end());
 	move(plan_.front());
 }
@@ -493,7 +506,9 @@ void RubensControls::finish()
 	bool good = best_ > 0 && best_ > worst_ * 1.07;
 	/* A peak at the edge of the local interval may lie beyond
 	 * it. Verify weak or unbracketed estimates by a full sweep. */
-	if (guided_ && (!good || ((peak_ == plan_.front() || peak_ == plan_.back()) &&
+	auto [loIt, hiIt] = std::minmax_element(plan_.begin(), plan_.end());
+	if (guided_ && (!good || (!plan_.empty() &&
+				  (peak_ == *loIt || peak_ == *hiIt) &&
 				  peak_ != far_ && peak_ != near_))) {
 		beginScan(false);
 		return;
