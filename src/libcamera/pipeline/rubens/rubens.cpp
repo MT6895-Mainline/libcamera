@@ -394,6 +394,8 @@ public:
 	 * sensor stretch the frame time, which silently halves the frame rate.
 	 */
 	unsigned int frameLength_ = 0;
+	unsigned int activeFrameLength_ = 0;
+	unsigned int maxVblank_ = 0;
 	double lineTimeNs_ = 0.0;
 
 	std::vector<RubensMem> metaBufs_;
@@ -441,7 +443,6 @@ public:
 	bool streaming_ = false;
 	bool signalsConnected_ = false;
 	std::map<FrameBuffer *, uint64_t> lastKernelTs_;
-	std::vector<uint8_t> lastFrame_;
 	ControlList lastMetadata_;
 	unsigned int staleFrames_ = 0;
 	int exposure_ = 0;
@@ -518,7 +519,7 @@ void RubensCameraData::describe()
 
 	ControlInfoMap::Map ctrls;
 
-	ctrls[&controls::ExposureTime] = ControlInfo(100, 30000, 8000);
+	ctrls[&controls::ExposureTime] = ControlInfo(100, 100000, 8000);
 	ctrls[&controls::AnalogueGain] = ControlInfo(rubensMinGain[info_->sensor] / 1024.0f,
 						     rubensMaxGain[info_->sensor] / 1024.0f,
 						     static_cast<float>(kDefaultGain) / kGainUnity);
@@ -959,6 +960,14 @@ int RubensCameraData::resourceCalc()
 	if (!fi.interval.numerator || !fi.interval.denominator || vblank < 0)
 		goto skip;
 	frameLength_ = sensorSize_.height + (unsigned int)vblank;
+	activeFrameLength_ = frameLength_;
+	maxVblank_ = 0;
+	{
+		struct v4l2_queryctrl qc = {};
+		qc.id = V4L2_CID_VBLANK;
+		if (!sensor_->rawIoctl(VIDIOC_QUERYCTRL, &qc) && qc.maximum > 0)
+			maxVblank_ = static_cast<unsigned int>(qc.maximum);
+	}
 
 	/* The shutter control counts lines in the selected sensor mode. */
 	lineTimeNs_ = (1e9 * static_cast<double>(fi.interval.numerator) /
@@ -1286,7 +1295,28 @@ void RubensCameraData::sensorSetExpGain(int exposure, int gain)
 
 	const int maxGain = rubensMaxGain[info_->sensor];
 	gain = std::clamp(gain, rubensMinGain[info_->sensor], maxGain);
-	exposure = std::clamp(exposure, 6, std::max(6, int(frameLength_) - 48));
+
+	/* Keep default 30 fps frame length for AE/short exposures; stretch
+	 * VBLANK only when a manual shutter exceeds the base frame length. */
+	if (frameLength_ > 0 && sensorSize_.height > 0) {
+		unsigned int minFL = frameLength_;
+		unsigned int wantFL = std::max(minFL, static_cast<unsigned int>(std::max(exposure, 6) + 48));
+		unsigned int wantVblank = wantFL - sensorSize_.height;
+		if (maxVblank_ > 0 && wantVblank > maxVblank_)
+			wantVblank = maxVblank_;
+		unsigned int targetFL = sensorSize_.height + wantVblank;
+		if (targetFL != activeFrameLength_) {
+			ctrl.id = V4L2_CID_VBLANK;
+			ctrl.value = static_cast<int>(wantVblank);
+			if (!sensor_->rawIoctl(VIDIOC_S_CTRL, &ctrl))
+				activeFrameLength_ = sensorSize_.height + static_cast<unsigned int>(std::max(ctrl.value, 0));
+			else
+				LOG(Rubens, Warning) << "Failed to set vblank: " << strerror(errno);
+		}
+	}
+
+	unsigned int fl = activeFrameLength_ ? activeFrameLength_ : frameLength_;
+	exposure = std::clamp(exposure, 6, std::max(6, int(fl) - 48));
 	/* The vendor sync control can return success without changing
 	 * the image. Use standard controls and track each accepted write. */
 	ctrl.id = V4L2_CID_EXPOSURE;
@@ -1319,7 +1349,7 @@ void RubensCameraData::applySensor(const ControlList &ctl)
 	int lines = exposure_ ? exposure_ : std::lround(8e6 / lineTimeNs_);
 	int value = gain_ ? gain_ : kDefaultGain;
 	if (exposure && lineTimeNs_ > 0)
-		lines = std::lround(std::clamp(*exposure, 100, 30000) * 1000.0 / lineTimeNs_);
+		lines = std::lround(std::clamp(*exposure, 100, 100000) * 1000.0 / lineTimeNs_);
 	if (gain && std::isfinite(*gain))
 		value = std::lround(std::clamp(*gain, 1.f, 32.f) * kGainUnity);
 	sensorSetExpGain(lines, value);
@@ -1621,7 +1651,7 @@ void RubensCameraData::handlePdBuffer(FrameBuffer *buffer)
 		++pdRepeated_;
 	} else {
 		pdLast_ = pdSignatures_[slot] = signature;
-		lag = phase.disparity(pdWindows_[slot]);
+		lag = phase.disparity(pdWindows_[slot], af_.pdafGain());
 		if (lag)
 			++pdValid_;
 	}
@@ -2064,12 +2094,12 @@ int PipelineHandlerRubens::start(Camera *camera, const ControlList *controls)
 
 	/* The sensor's stream-on init wipes an earlier exposure set. */
 	data->staleFrames_ = 0;
-	data->lastFrame_.clear();
 	data->lastMetadata_.clear();
 	data->lastKernelTs_.clear();
 	data->pending_.clear();
 	rubens_reset_frames();
 	data->exposure_ = data->gain_ = 0;
+	data->activeFrameLength_ = data->frameLength_;
 	data->queued_ = data->lastStart_ = 0;
 	data->sensorAuto_ = true;
 	data->metered_.reset();
@@ -2165,7 +2195,8 @@ int PipelineHandlerRubens::queueRequestDevice(Camera *camera, Request *request)
 	bool awb = ctl.get(controls::AwbEnable).value_or(data->queuedAwb_);
 	auto gains = awb ? data->af_.colourGains() : data->queuedGains_;
 	rubens_frame isp{ static_cast<uint32_t>(crop.x), static_cast<uint32_t>(crop.y),
-			  crop.width, crop.height, gains[0], gains[1] };
+			  crop.width, crop.height, gains[0], gains[1],
+			  data->gain_ > 0 ? static_cast<unsigned int>(data->gain_) : 0u };
 
 	/* The internal buffers of this frame follow the media request lease. */
 	index = data->slotOf(v4l2Request);
@@ -2290,14 +2321,9 @@ void PipelineHandlerRubens::captureBufferReady(FrameBuffer *buffer)
 		for (const FrameBuffer::Plane &plane : buffer->planes())
 			total += plane.length;
 
-		/*
-		 * The kernel occasionally completes a buffer without writing a
-		 * frame into it (its timestamp is left at the value of the first
-		 * frame that used the buffer, and the pixels are that old frame).
-		 * Hand the application the previous frame instead of the stale
-		 * image: a repeated frame is invisible, a jump in brightness is
-		 * exactly the flicker the user sees.
-		 */
+		/* Track repeated kernel buffer timestamps so a stale buffer never
+		 * drives AE/AWB/AF metering. Avoid copying every NV12 frame into a
+		 * shadow buffer (~87 MB/s at 30 fps). */
 		const uint64_t kernelTs = buffer->metadata().timestamp;
 		auto tsIt = data->lastKernelTs_.find(buffer);
 		bool stale = kernelTs && tsIt != data->lastKernelTs_.end() &&
@@ -2305,16 +2331,15 @@ void PipelineHandlerRubens::captureBufferReady(FrameBuffer *buffer)
 
 		data->lastKernelTs_[buffer] = kernelTs;
 
-		void *va = mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_SHARED,
-				buffer->planes()[0].fd.get(), 0);
-		if (va != MAP_FAILED) {
-			if (stale && data->lastFrame_.size() == total) {
-				memcpy(va, data->lastFrame_.data(), total);
-				repeated = true;
-				if (!data->staleFrames_++)
-					LOG(Rubens, Info) << "stale frame replaced with the previous one";
-			} else if (!stale) {
-				auto *nv12 = static_cast<uint8_t *>(va);
+		if (stale) {
+			repeated = true;
+			if (!data->staleFrames_++)
+				LOG(Rubens, Warning) << "stale frame detected (skipped metering)";
+		} else {
+			void *va = mmap(nullptr, total, PROT_READ, MAP_SHARED,
+					buffer->planes()[0].fd.get(), 0);
+			if (va != MAP_FAILED) {
+				const auto *nv12 = static_cast<const uint8_t *>(va);
 				const auto &cfg = data->stream_.configuration();
 				int exp = exposure.lines, gain = exposure.gain;
 				if (data->sensorAuto_ && exp && gain &&
@@ -2323,9 +2348,8 @@ void PipelineHandlerRubens::captureBufferReady(FrameBuffer *buffer)
 					data->metered_ = RubensCameraData::Exposure{ exp, gain };
 				data->af_.update(nv12, total, cfg.size, cfg.stride, crop);
 				measured = true;
-				data->lastFrame_.assign(nv12, nv12 + total);
+				munmap(va, total);
 			}
-			munmap(va, total);
 		}
 	}
 
@@ -2350,7 +2374,8 @@ void PipelineHandlerRubens::captureBufferReady(FrameBuffer *buffer)
 		}
 	}
 	md.set(controls::FrameDuration, static_cast<int64_t>(
-		std::llround(data->frameLength_ * data->lineTimeNs_ / 1000.)));
+		std::llround((data->activeFrameLength_ ? data->activeFrameLength_ : data->frameLength_) *
+			     data->lineTimeNs_ / 1000.)));
 
 	/*
 	 * The request may also carry the two PDAF sub-aperture buffers, which

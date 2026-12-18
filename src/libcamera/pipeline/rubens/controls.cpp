@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 #include "controls.h"
+#include "isp.h"
 
 #include <algorithm>
 #include <cmath>
@@ -82,6 +83,13 @@ void RubensControls::describe(MediaDevice *media, unsigned int sensor, const Siz
 		factory_[0] *= std::clamp(refR * green / r, 0.85, 1.15);
 		factory_[1] *= std::clamp(refB * green / b, 0.85, 1.15);
 	}
+	std::ifstream lsc(prefix + "lsc", std::ios::binary);
+	if (lsc) {
+		std::vector<uint8_t> buf((std::istreambuf_iterator<char>(lsc)),
+					 std::istreambuf_iterator<char>());
+		if (!rubens_set_otp_lsc(size.width, size.height, buf.data(), buf.size()))
+			LOG(Rubens, Info) << "Applied per-unit OTP LSC calibration for sensor" << sensor;
+	}
 	if (!motor)
 		return;
 
@@ -106,13 +114,44 @@ void RubensControls::describe(MediaDevice *media, unsigned int sensor, const Siz
 	map[&controls::AfWindows] = ControlInfo(Rectangle{}, Rectangle(size), Span<const Rectangle, 1>{ { Rectangle{} } });
 	map[&controls::LensPosition] = ControlInfo(minD_, maxD_, std::clamp(2.f, minD_, maxD_));
 
-	/* Load per-unit PDAF PD02 8x8 DCC grid from EEPROM sysfs if present. */
+	/* Load per-unit PDAF PD01 4x20 optical GainMap and PD02 8x8 DCC grid. */
 	pdafSlope_ = 0;
 	pdafGridValid_ = false;
+	pdafGainValid_ = false;
 	std::ifstream pd(prefix + "pdaf", std::ios::binary);
 	if (pd) {
 		std::vector<uint8_t> buf((std::istreambuf_iterator<char>(pd)),
 					 std::istreambuf_iterator<char>());
+		const char m1[] = "PD01";
+		if (buf.size() >= 16 + 240 * 2 &&
+		    std::equal(m1, m1 + 4, buf.begin()) &&
+		    buf[12] == 4 && buf[13] == 0 && buf[14] == 20 && buf[15] == 0) {
+			auto u16le = [&](size_t idx) -> uint16_t {
+				size_t o = 16 + idx * 2;
+				return uint16_t(buf[o] | (buf[o + 1] << 8));
+			};
+			bool ok = true;
+			double peakL = 0, peakR = 0;
+			for (size_t i = 0; i < 80; ++i) {
+				double gl = u16le(80 + i);
+				double gr = u16le(160 + i);
+				if (gl < 100 || gl > 2048 || gr < 100 || gr > 2048) {
+					ok = false;
+					break;
+				}
+				peakL = std::max(peakL, gl);
+				peakR = std::max(peakR, gr);
+			}
+			if (ok && peakL > 0 && peakR > 0) {
+				/* Keep centre gain ~= 1.0 and flatten corner vignetting. */
+				double ref = 0.5 * (peakL + peakR);
+				for (size_t i = 0; i < 80; ++i) {
+					pdafGain_.left[i] = ref / double(u16le(80 + i));
+					pdafGain_.right[i] = ref / double(u16le(160 + i));
+				}
+				pdafGainValid_ = true;
+			}
+		}
 		const char magic[] = "PD02";
 		auto it = std::search(buf.begin(), buf.end(), magic, magic + 4);
 		if (it != buf.end()) {
@@ -146,7 +185,8 @@ void RubensControls::describe(MediaDevice *media, unsigned int sensor, const Siz
 	}
 	LOG(Rubens, Info) << "Main lens " << lensDevice_ << " calibrated " << far_ << ".." << near_
 			  << " pdaf_center_slope=" << (pdafSlope_ > 0 ? pdafSlope_ : (near_ - far_) / 2.0)
-			  << (pdafGridValid_ ? " (8x8 DCC)" : " (fallback)");
+			  << (pdafGridValid_ ? " (8x8 DCC)" : " (fallback)")
+			  << (pdafGainValid_ ? " +PD01 GainMap" : "");
 }
 
 void RubensControls::start()

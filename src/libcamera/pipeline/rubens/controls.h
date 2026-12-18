@@ -12,6 +12,8 @@
 #include <libcamera/controls.h>
 #include <libcamera/geometry.h>
 
+#include "phase.h"
+
 namespace libcamera {
 
 class MediaDevice;
@@ -38,6 +40,10 @@ public:
 		      bool motor, ControlInfoMap::Map &map);
 	void start();
 	void stop();
+	const RubensPdafGain *pdafGain() const
+	{
+		return pdafGainValid_ ? &pdafGain_ : nullptr;
+	}
 	void apply(const ControlList &controls, const Rectangle &window);
 	void update(const uint8_t *nv12, size_t length, const Size &size,
 		    unsigned int stride, const Rectangle &crop);
@@ -79,6 +85,8 @@ private:
 	double pdafSlope_ = 0;
 	double pdafGrid_[64]{};
 	bool pdafGridValid_ = false;
+	RubensPdafGain pdafGain_{};
+	bool pdafGainValid_ = false;
 	unsigned int stable_ = 0;
 	unsigned int defocus_ = 0;
 	bool guided_ = false;

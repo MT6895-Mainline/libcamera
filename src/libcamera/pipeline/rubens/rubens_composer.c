@@ -41,6 +41,127 @@
 #include "xaga_meta_blob.h"
 #include "rubens_tuning.h"
 
+static uint8_t g_otp_lsci[4][RUBENS_LSC_CT_NUM][RUBENS_LSCI_SIZE];
+static bool g_otp_lsci_valid[4];
+
+static int rubens_sensor_index(unsigned int w, unsigned int h)
+{
+	unsigned int i;
+
+	for (i = 0; i < sizeof(rubens_tuning_table) / sizeof(rubens_tuning_table[0]); i++) {
+		if (rubens_tuning_table[i].width == w && rubens_tuning_table[i].height == h)
+			return (int)i;
+	}
+	return -1;
+}
+
+static uint64_t rubens_scale_sm20_triplet(uint64_t q, double scale)
+{
+	uint64_t out = 0;
+	unsigned int k;
+
+	for (k = 0; k < 3; k++) {
+		uint32_t v = (uint32_t)((q >> (20 * k)) & 0xfffffu);
+		uint32_t sign = v & 0x80000u;
+		uint32_t mag = v & 0x7ffffu;
+		double sm = (double)mag * scale;
+		uint32_t nm = (uint32_t)(sm + 0.5);
+		if (nm > 0x7ffffu)
+			nm = 0x7ffffu;
+		if (nm == 0)
+			sign = 0;
+		out |= ((uint64_t)(sign | nm)) << (20 * k);
+	}
+	return out;
+}
+
+int rubens_set_otp_lsc(unsigned int w, unsigned int h,
+		       const uint8_t *raw, unsigned int len)
+{
+	int sidx = rubens_sensor_index(w, h);
+	const struct rubens_sensor_tuning *t;
+	double unit_grid[RUBENS_OTP_LSC_ELEMS];
+	double gold_grid[RUBENS_OTP_LSC_ELEMS];
+	double ratio[256][4];
+	unsigned int i, r, c, ch, ct, k;
+	double center_norm[4] = { 0, 0, 0, 0 };
+
+	if (sidx < 0 || sidx >= 4 || !raw || len < 0x44u + RUBENS_OTP_LSC_ELEMS * 2u)
+		return -1;
+	if (raw[8] != 15 || raw[9] != 0 || raw[10] != 15 || raw[11] != 0)
+		return -1;
+
+	t = &rubens_tuning_table[sidx];
+	for (i = 0; i < RUBENS_OTP_LSC_ELEMS; i++) {
+		uint16_t u = (uint16_t)(raw[0x44u + i * 2] | (raw[0x44u + i * 2 + 1] << 8));
+		uint16_t g = t->lsc_golden[i];
+		if (u < 4096u || u > 60000u || g < 4096u || g > 60000u)
+			return -1;
+		unit_grid[i] = (double)u;
+		gold_grid[i] = (double)g;
+	}
+
+	/* Normalize each channel at the 15x15 centre vertex (7, 7). */
+	for (ch = 0; ch < 4; ch++) {
+		unsigned int ci = (7u * 15u + 7u) * 4u + ch;
+		center_norm[ch] = unit_grid[ci] / gold_grid[ci];
+	}
+
+	/* Bilinearly sample unit/golden ratio at each 16x16 LSCI block centre.
+	 * Channel order verified across all four sensors: LSCI[ch] = OTP[3-ch]. */
+	for (r = 0; r < 16; r++) {
+		double gy = ((double)r + 0.5) * (14.0 / 16.0);
+		unsigned int y0 = (unsigned int)gy;
+		unsigned int y1 = y0 < 14 ? y0 + 1 : 14;
+		double fy = gy - (double)y0;
+		for (c = 0; c < 16; c++) {
+			double gx = ((double)c + 0.5) * (14.0 / 16.0);
+			unsigned int x0 = (unsigned int)gx;
+			unsigned int x1 = x0 < 14 ? x0 + 1 : 14;
+			double fx = gx - (double)x0;
+			unsigned int blk = r * 16 + c;
+			for (ch = 0; ch < 4; ch++) {
+				unsigned int och = 3u - ch;
+				double r00 = (unit_grid[(y0 * 15 + x0) * 4 + och] /
+					      gold_grid[(y0 * 15 + x0) * 4 + och]) / center_norm[och];
+				double r01 = (unit_grid[(y0 * 15 + x1) * 4 + och] /
+					      gold_grid[(y0 * 15 + x1) * 4 + och]) / center_norm[och];
+				double r10 = (unit_grid[(y1 * 15 + x0) * 4 + och] /
+					      gold_grid[(y1 * 15 + x0) * 4 + och]) / center_norm[och];
+				double r11 = (unit_grid[(y1 * 15 + x1) * 4 + och] /
+					      gold_grid[(y1 * 15 + x1) * 4 + och]) / center_norm[och];
+				double top = r00 * (1.0 - fx) + r01 * fx;
+				double bot = r10 * (1.0 - fx) + r11 * fx;
+				double val = top * (1.0 - fy) + bot * fy;
+				if (val < 0.85)
+					val = 0.85;
+				else if (val > 1.18)
+					val = 1.18;
+				ratio[blk][ch] = val;
+			}
+		}
+	}
+
+	for (ct = 0; ct < RUBENS_LSC_CT_NUM; ct++) {
+		const uint8_t *src = t->lsci[ct];
+		uint8_t *dst = g_otp_lsci[sidx][ct];
+		for (i = 0; i < 256; i++) {
+			for (ch = 0; ch < 4; ch++) {
+				unsigned int off = i * 128u + ch * 32u;
+				double sc = ratio[i][ch];
+				for (k = 0; k < 4; k++) {
+					uint64_t q;
+					memcpy(&q, src + off + k * 8u, sizeof(q));
+					q = rubens_scale_sm20_triplet(q, sc);
+					memcpy(dst + off + k * 8u, &q, sizeof(q));
+				}
+			}
+		}
+	}
+	g_otp_lsci_valid[sidx] = true;
+	return 0;
+}
+
 const uint32_t *rubens_sensor_dm(unsigned int w, unsigned int h)
 {
 	unsigned int i;
@@ -63,19 +184,15 @@ static unsigned int rubens_apply_tuning(uint8_t *meta, uint8_t *wb_lsci,
 					unsigned int red, unsigned int blue)
 {
 	const struct rubens_sensor_tuning *t = NULL;
+	int sidx = rubens_sensor_index(w, h);
 	unsigned int i, lo = 0, hi = 0, lsc_idx = 2;
 	double rb, r0, r1, frac = 0.0;
 	int32_t m[9];
 	uint32_t packed[6];
 
-	for (i = 0; i < sizeof(rubens_tuning_table) / sizeof(rubens_tuning_table[0]); i++) {
-		if (rubens_tuning_table[i].width == w && rubens_tuning_table[i].height == h) {
-			t = &rubens_tuning_table[i];
-			break;
-		}
-	}
-	if (!t)
+	if (sidx < 0)
 		return lsc_idx;
+	t = &rubens_tuning_table[sidx];
 
 	if (red && blue) {
 		rb = (double)red / (double)blue;
@@ -129,11 +246,16 @@ static unsigned int rubens_apply_tuning(uint8_t *meta, uint8_t *wb_lsci,
 		lsc_idx = (unsigned int)idx;
 	}
 
-	memcpy(meta + RUBENS_LSCI_OFFSET, t->lsci[lsc_idx], RUBENS_LSCI_SIZE);
-	if (wb_lsci && (!last_lsc_idx || *last_lsc_idx != (int)lsc_idx)) {
-		memcpy(wb_lsci, t->lsci[lsc_idx], RUBENS_LSCI_SIZE);
-		if (last_lsc_idx)
-			*last_lsc_idx = (int)lsc_idx;
+	{
+		const uint8_t *lsci_src = g_otp_lsci_valid[sidx] ?
+					  g_otp_lsci[sidx][lsc_idx] :
+					  t->lsci[lsc_idx];
+		memcpy(meta + RUBENS_LSCI_OFFSET, lsci_src, RUBENS_LSCI_SIZE);
+		if (wb_lsci && (!last_lsc_idx || *last_lsc_idx != (int)lsc_idx)) {
+			memcpy(wb_lsci, lsci_src, RUBENS_LSCI_SIZE);
+			if (last_lsc_idx)
+				*last_lsc_idx = (int)lsc_idx;
+		}
 	}
 	memcpy(meta + RUBENS_CCM_R1_OFF, packed, sizeof(packed));
 	memcpy(meta + RUBENS_CCM_R2_OFF, packed, sizeof(packed));
@@ -659,14 +781,21 @@ static int compose_frame(struct session *s, const uint8_t *fp,
 	}
 
 	/* The kernel clears the metadata buffer after the first frame.
-	 * Restore the statistics, lens shading and colour tables before DMA. */
-	memcpy((void *)(uintptr_t)meta, kXagaMetaBlob, kXagaMetaBlobSize);
-	if (!s->frame_no)
-		s->last_lsc_idx = -1;
-	rubens_apply_tuning((uint8_t *)(uintptr_t)meta,
-			    (uint8_t *)wbv + 0x2000 + (RUBENS_LSCI_OFFSET - 0x10000),
-			    &s->last_lsc_idx,
-			    g_sensor_w, g_sensor_h, settings.red, settings.blue);
+	 * Copy kXagaMetaBlob around the LSCI window so rubens_apply_tuning()
+	 * writes the 32 KiB Rubens lens-shading table only once per frame. */
+	{
+		uint8_t *m = (uint8_t *)(uintptr_t)meta;
+		const size_t tail_off = RUBENS_LSCI_OFFSET + RUBENS_LSCI_SIZE;
+
+		memcpy(m, kXagaMetaBlob, RUBENS_LSCI_OFFSET);
+		memcpy(m + tail_off, kXagaMetaBlob + tail_off, kXagaMetaBlobSize - tail_off);
+		if (!s->frame_no)
+			s->last_lsc_idx = -1;
+		rubens_apply_tuning(m,
+				    (uint8_t *)wbv + 0x2000 + (RUBENS_LSCI_OFFSET - 0x10000),
+				    &s->last_lsc_idx,
+				    g_sensor_w, g_sensor_h, settings.red, settings.blue);
+	}
 	patch_afo_header(fp, fplen, meta);
 	if (!s->frame_no)
 		memcpy((uint8_t *)wbv + 0x2000, (const uint8_t *)meta + 0x10000, 0xb700);

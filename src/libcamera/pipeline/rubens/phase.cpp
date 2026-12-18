@@ -38,10 +38,26 @@ void RubensPhase::unpack(uint16_t *dst, unsigned int aperture) const
 	}
 }
 
+static double sampleGain4x20(const double grid[80], double x, double y,
+			     unsigned int w, unsigned int h)
+{
+	double gx = std::clamp((x / w) * 19.0, 0.0, 19.0);
+	double gy = std::clamp((y / h) * 3.0, 0.0, 3.0);
+	int x0 = int(gx), y0 = int(gy);
+	int x1 = std::min(x0 + 1, 19), y1 = std::min(y0 + 1, 3);
+	double fx = gx - x0, fy = gy - y0;
+	double top = grid[y0 * 20 + x0] * (1.0 - fx) + grid[y0 * 20 + x1] * fx;
+	double bot = grid[y1 * 20 + x0] * (1.0 - fx) + grid[y1 * 20 + x1] * fx;
+	return top * (1.0 - fy) + bot * fy;
+}
+
 /* Normalized cross-correlation of horizontal gradients. Integrate two
  * block rows vertically for noise rejection. Both apertures have the
- * same row-dependent offset, so it cancels when comparing the profiles. */
-std::optional<double> RubensPhase::disparity(Rectangle window) const
+ * same row-dependent offset, so it cancels when comparing the profiles.
+ * When PD01 optical GainMap is supplied, flatten both apertures' radial
+ * vignetting before taking horizontal gradients. */
+std::optional<double> RubensPhase::disparity(Rectangle window,
+					     const RubensPdafGain *gain) const
 {
 	if (!data_)
 		return std::nullopt;
@@ -60,7 +76,7 @@ std::optional<double> RubensPhase::disparity(Rectangle window) const
 
 	double energy = 0, other[2 * radius + 1]{}, cross[2 * radius + 1]{};
 	for (int y = y0; y + 16 <= y1; y += 16) {
-		int a[width]{}, b[width]{};
+		double a[width]{}, b[width]{};
 		for (int v = y; v < y + 16; ++v) {
 			const uint8_t *line = data_ + v * stride_;
 			for (int x = x0 - border; x < x1 + border; ++x) {
@@ -70,12 +86,19 @@ std::optional<double> RubensPhase::disparity(Rectangle window) const
 				b[x] += pair[1];
 			}
 		}
+		if (gain) {
+			double cy = y + 8.0;
+			for (int x = x0 - border; x < x1 + border; ++x) {
+				a[x] *= sampleGain4x20(gain->left, x, cy, width, height);
+				b[x] *= sampleGain4x20(gain->right, x, cy, width, height);
+			}
+		}
 		for (int x = x0; x < x1; ++x) {
-			int left = a[x + 2] + a[x + 1] - a[x - 2] - a[x - 1];
+			double left = a[x + 2] + a[x + 1] - a[x - 2] - a[x - 1];
 			energy += left * left;
 			for (int k = 0; k <= 2 * radius; ++k) {
 				int i = x + k - radius;
-				int right = b[i + 2] + b[i + 1] - b[i - 2] - b[i - 1];
+				double right = b[i + 2] + b[i + 1] - b[i - 2] - b[i - 1];
 				cross[k] += left * right;
 				other[k] += right * right;
 			}

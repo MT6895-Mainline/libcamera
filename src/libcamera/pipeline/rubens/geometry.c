@@ -141,13 +141,28 @@ int rubens_append(struct cq *cq, unsigned int reg,
 		return cq_append(cq, reg, words, n, flags);
 	}
 
-	/* Per-sensor OBC (black-level) offset from Rubens ISP_param.db obcofst.
+	/* Per-sensor OBC (black-level) offset from Rubens ISP_param.db obcofst
+	 * plus 3-tier ISO-adaptive BPC (bpcbpc entries [0], [9], [10]).
 	 * DB stores Q2 22-bit signed (-256 = -64.0, GC02M1 -257 = -64.25);
 	 * hardware block 0x31040 words[46..49] store Q12 32-bit signed (<< 10). */
 	if (base == 0x31040 && n >= 50 && n <= sizeof(words) / sizeof(words[0])) {
+		static const uint32_t bpc_hi[15] = {
+			0xc0000000u, 0x00a00274u, 0x03f0075cu, 0x06130600u, 0x05f21024u,
+			0x93000000u, 0x008c02c8u, 0x02b80828u, 0x07e8e600u, 0x530a2800u,
+			0x01414640u, 0x24800000u, 0x05e02800u, 0x80000000u, 0x00800000u
+		};
+		static const uint32_t bpc_vhi[15] = {
+			0xc0000000u, 0x00ea0310u, 0x04540588u, 0x053d0600u, 0x051c0e98u,
+			0x93000000u, 0x0070029cu, 0x02ac0658u, 0x0720e600u, 0x53022c00u,
+			0x01414640u, 0x24800000u, 0x05e02800u, 0x80000000u, 0x00800000u
+		};
 		uint32_t obc = (w == 1600 && h == 1200) ? 0xfffbfc00u : 0xfffc0000u;
 
 		memcpy(words, src, n * sizeof(*words));
+		if (frame->gain >= 20480u)
+			memcpy(words, bpc_vhi, sizeof(bpc_vhi));
+		else if (frame->gain >= 12288u)
+			memcpy(words, bpc_hi, sizeof(bpc_hi));
 		words[46] = obc;
 		words[47] = obc;
 		words[48] = obc;

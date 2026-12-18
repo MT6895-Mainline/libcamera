@@ -9,6 +9,11 @@
 
 namespace libcamera {
 
+struct RubensPdafGain {
+	double left[80];  /* 4 x 20 normalized inverse gain (center ~= 1.0) */
+	double right[80]; /* 4 x 20 normalized inverse gain (center ~= 1.0) */
+};
+
 /* IMX582 preview VC1, CSI-2 packed RAW10. Each 8 x 16 sensor block
  * supplies eight pairs. Each row interleaves the two apertures in X. */
 class RubensPhase
@@ -22,7 +27,8 @@ public:
 	RubensPhase(const uint8_t *data, unsigned int stride, size_t length);
 	uint64_t fingerprint() const;
 	void unpack(uint16_t *dst, unsigned int aperture) const;
-	std::optional<double> disparity(Rectangle window) const;
+	std::optional<double> disparity(Rectangle window,
+					const RubensPdafGain *gain = nullptr) const;
 
 private:
 	const uint8_t *data_;

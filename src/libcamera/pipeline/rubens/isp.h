@@ -16,6 +16,7 @@ int rubens_ccd_init(void);
 struct rubens_frame {
 	uint32_t x, y, width, height;
 	unsigned int red, blue;
+	unsigned int gain; /* sensor analogue gain, 1024 = 1x */
 };
 
 void rubens_reset_frames(void);
@@ -26,6 +27,9 @@ int rubens_append(struct cq *cq, unsigned int reg, const uint32_t *src,
 		  const struct rubens_frame *frame);
 
 const uint32_t *rubens_sensor_dm(unsigned int w, unsigned int h);
+
+int rubens_set_otp_lsc(unsigned int w, unsigned int h,
+		       const uint8_t *raw, unsigned int len);
 
 #ifdef __cplusplus
 }
