@@ -64,7 +64,7 @@ std::optional<double> RubensPhase::disparity(Rectangle window,
 	if (!window.width || !window.height)
 		window = { 1000, 750, 2000, 1500 };
 
-	constexpr int radius = 4;
+	constexpr int radius = 6;
 	constexpr int border = radius + 2;
 	/* The first PDAF block starts at (17,12) in sensor coordinates. */
 	int x0 = std::max(border, (window.x - 17) / 8);

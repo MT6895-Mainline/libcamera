@@ -246,7 +246,7 @@ void RubensControls::advanceLens()
 {
 	if (!lens_.isValid() || target_ == dac_ || pause_ == controls::AfPauseStatePaused)
 		return;
-	const int next = dac_ + std::clamp(target_ - dac_, -48, 48);
+	const int next = dac_ + std::clamp(target_ - dac_, -96, 96);
 	v4l2_control control{};
 	control.id = V4L2_CID_FOCUS_ABSOLUTE;
 	control.value = next;
@@ -265,8 +265,13 @@ void RubensControls::advanceLens()
 void RubensControls::phase(std::optional<double> lag)
 {
 	phaseFresh_ = true;
-	if (!lag || !lens_.isValid() || hold_ || dac_ != target_) {
+	if (!lens_.isValid() || hold_ || dac_ != target_) {
 		stable_ = 0;
+		return;
+	}
+	if (!lag) {
+		if (stable_ > 0)
+			--stable_;
 		return;
 	}
 	if (!stable_ || std::abs(*lag - lag_) > 0.10) {
