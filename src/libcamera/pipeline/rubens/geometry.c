@@ -1,0 +1,166 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+
+#include <stdint.h>
+
+#include <string.h>
+
+#include "cq.h"
+#include "isp.h"
+
+#include "xaga_drzs.h"
+
+/*
+ * Two pixels per tick, one RAW bank. The reference program is 4640x3472.
+ * TG and YUV use physical pixels. RAW horizontal counters downstream of
+ * the unpacker count pairs. Leave DMA base addresses to the composer.
+ */
+static inline uint32_t rubens_pair(unsigned int hi, unsigned int lo)
+{
+	return (hi << 16) | lo;
+}
+
+static inline uint32_t rubens_recip(unsigned int cells)
+{
+	unsigned int shift = 0;
+
+	while (cells > (3u << shift))
+		++shift;
+	return rubens_pair(shift, ((512u << shift) + cells / 2) / cells);
+}
+
+static inline uint32_t rubens_geometry_word(unsigned int reg, uint32_t v,
+					    unsigned int w, unsigned int h)
+{
+	const unsigned int pairs = w / 2;
+	const unsigned int rows = h / 2;
+	const unsigned int gx = (w + 9) / 10, gy = (h + 7) / 8;
+	const unsigned int nx = (gx + 1) / 2, ny = (gy + 1) / 2;
+	const unsigned int ax = (pairs / 128) & ~1u, ay = (h / 96) & ~1u;
+	const unsigned int bx = (w / 40) & ~1u, by = (h / 60) & ~1u;
+	const unsigned int tx = (w + 23) / 24 * 4, ty = (h + 23) / 24 * 4;
+	const unsigned int lx = w - 5 * tx, ly = h - 5 * ty;
+
+	/* The sub-CQ selects the physical Bayer phase, BGGR or RGGB. */
+	if (reg == 0x30070)
+		return (v & ~3u) | (w == 4000 ? 0u : 3u);
+
+	switch (reg) {
+	case 0x30708: return w << 16;
+	case 0x3070c: return h << 16;
+	case 0x30884: case 0x31004: case 0x52508:
+		return (w - 1) << 16;
+	case 0x30888: case 0x31008: case 0x324c8:
+		return h;
+	case 0x30940: case 0x324c4: case 0x32578: case 0x325f8:
+	case 0x32680: case 0x327c0: case 0x32b00: case 0x32e00: case 0x51084:
+		return (pairs - 1) << 16;
+	case 0x30944: case 0x32684: case 0x327c4: case 0x32b04:
+	case 0x32e04: case 0x5250c:
+		return (h - 1) << 16;
+	case 0x31110: return rubens_pair(h - 1, w - 1);
+
+	/* Lens shading uses a 16 by 16 grid of Bayer cells. */
+	case 0x32184: return rubens_pair(2, pairs / 16);
+	case 0x32188: return rubens_pair(2, rows / 16);
+	case 0x3218c: case 0x32190:
+		return rubens_pair(pairs - 15 * (pairs / 16), rows - 15 * (rows / 16));
+	case 0x3219c: case 0x53340: return rubens_pair(w, h);
+	case 0x32308: return rubens_pair(gy, gx);
+	case 0x3230c: return rubens_recip(gx);
+	case 0x32310: return rubens_recip(gy);
+	case 0x32324: return (gx - 1) << 16;
+	case 0x32328: return (gy - 1) << 16;
+	case 0x3236c: case 0x504ac: return rubens_pair(h, w);
+	case 0x32508: return rubens_pair(ny, nx);
+	case 0x3250c: case 0x325bc: case 0x325c0: case 0x325c4: return nx * ny;
+	case 0x32514: case 0x325a8: case 0x325ac: case 0x325b0: return 2 * nx * ny;
+	case 0x32570: return rubens_pair(h, pairs);
+	case 0x32574: return rubens_pair(rows, pairs);
+	case 0x3257c: case 0x325fc: return (rows - 1) << 16;
+
+	/* Centre the existing 107 x 82 statistics grid. It has a fixed
+	 * 32-byte record size and remains inside the existing AFO plane. */
+	case 0x326d0: return w;
+	case 0x326d4: return rubens_pair((h - 82 * 16) / 2, (w - 107 * 16) / 2);
+	case 0x32844: return rubens_pair((h - 96 * ay) / 2, (pairs - 128 * ax) / 2);
+	case 0x32848: case 0x3284c: return rubens_pair(ay, ax);
+	case 0x32894: case 0x3289c: return ((1u << 26) + ax * ay / 2) / (ax * ay);
+	case 0x32898: return ((1u << 25) + ax * ay / 2) / (ax * ay);
+	case 0x328a0: return (ax * ay * 5 + 16) / 32;
+	case 0x32a00: return rubens_pair(rows - 1, w / 8 - 1);
+	case 0x32ac4: return rubens_pair((h - by * 60) / 2, (w - bx * 40) / 4);
+	case 0x32ac8: case 0x32acc: return rubens_pair(by, bx);
+	case 0x32ad4: case 0x32adc: return ((1u << 26) + bx * by / 2) / (bx * by);
+	case 0x32ad8: return ((1u << 25) + bx * by / 2) / (bx * by);
+	/* FLKO consumes even horizontal block counts. Its DMA height
+	 * must equal the number of three-row groups the block emits. */
+	case 0x32b88: return rubens_pair((h - 46) / 3, (pairs / 6) & ~1u);
+	case 0x34d34: return 3 * ((h - 46) / 3) - 1;
+
+	/* YUV local tone map tile geometry, including the short final tile. */
+	case 0x51088: return rows;
+	case 0x5178c: return rubens_pair(w * 2, h * 8);
+	case 0x51c20: return rubens_pair(pairs, rows);
+	case 0x51c44: return rubens_pair(tx, tx * 4);
+	case 0x51c48: return tx * tx;
+	case 0x51c50: return rubens_pair(lx, lx * 4);
+	case 0x51c54: return tx * tx;
+	case 0x51c58: case 0x51c5c: return tx * lx;
+	case 0x51c60: return lx * lx;
+	case 0x51c64: return tx * ty;
+	case 0x51c68: return lx * ty;
+	case 0x51c6c: return tx * ly;
+	case 0x51c70: return lx * ly;
+	case 0x51c84: return rubens_pair(w * 2 - 4, h * 8 - 16);
+	default:
+		if ((reg >= 0x32988 && reg <= 0x329ac) ||
+		    (reg >= 0x329c0 && reg <= 0x329e4))
+			return (((reg & 4) ? w / 8 : rows) - 1) << 16;
+		return v;
+	}
+}
+
+/* Transform inline words before the composer sets the DMA addresses. */
+int rubens_append(struct cq *cq, unsigned int reg,
+		  const uint32_t *src, unsigned int n, unsigned int flags,
+		  unsigned int w, unsigned int h, const struct rubens_frame *frame)
+{
+	uint32_t words[511];
+	unsigned int base = (flags << 16) | reg;
+
+	/* The RAW white balance block precedes the ISP colour matrix.
+	 * Keep both green fields, and change red and blue in the same CQ. */
+	if (base == 0x321c0) {
+		uint32_t gains = rubens_pair(frame->red, frame->blue);
+
+		if (n < 2 || n > sizeof(words) / sizeof(words[0]))
+			return -1;
+		memcpy(words, src, n * sizeof(*words));
+		words[0] = (src[0] & 0xffff0000u) | (gains & 0xffffu);
+		words[1] = (src[1] & 0xffffu) | (gains & 0xffff0000u);
+		return cq_append(cq, reg, words, n, flags);
+	}
+
+	const int sony = w == 4000 || w == 2592;
+	const int scaler = base == 0x52540 || base == 0x525c0;
+	if (!sony && (!scaler || (frame->width == w && frame->height == h)))
+		return cq_append(cq, reg, src, n, flags);
+	if (n > sizeof(words) / sizeof(words[0]))
+		return -1;
+	for (unsigned int i = 0; i < n; ++i)
+		words[i] = sony ? rubens_geometry_word(base + 4 * i, src[i], w, h) : src[i];
+	if (scaler) {
+		struct xaga_crop crop = { frame->x, frame->y, frame->width, frame->height };
+
+		if (n != 9 || words[2] != rubens_pair(1200, 1604))
+			return -1;
+		words[1] = rubens_pair(h, w);
+		if (w == 2592)
+			words[2] = rubens_pair(1200, 1600);
+		if (base == 0x52540)
+			xaga_drzs8t_words(words, &crop);
+		else
+			xaga_drzh2n_words(words, &crop);
+	}
+	return cq_append(cq, reg, words, n, flags);
+}
