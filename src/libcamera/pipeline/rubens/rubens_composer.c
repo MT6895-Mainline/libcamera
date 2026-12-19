@@ -41,8 +41,8 @@
 #include "xaga_meta_blob.h"
 #include "rubens_tuning.h"
 
-static uint8_t g_otp_lsci[4][RUBENS_LSC_CT_NUM][RUBENS_LSCI_SIZE];
-static bool g_otp_lsci_valid[4];
+static uint8_t g_otp_lsci[RUBENS_SENSOR_COUNT][RUBENS_LSC_CT_NUM][RUBENS_LSCI_SIZE];
+static bool g_otp_lsci_valid[RUBENS_SENSOR_COUNT];
 
 static int rubens_sensor_index(unsigned int w, unsigned int h)
 {
@@ -86,7 +86,7 @@ int rubens_set_otp_lsc(unsigned int w, unsigned int h,
 	unsigned int i, r, c, ch, ct, k;
 	double center_norm[4] = { 0, 0, 0, 0 };
 
-	if (sidx < 0 || sidx >= 4 || !raw || len < 0x44u + RUBENS_OTP_LSC_ELEMS * 2u)
+	if (sidx < 0 || !raw || len < 0x44u + RUBENS_OTP_LSC_ELEMS * 2u)
 		return -1;
 	if (raw[8] != 15 || raw[9] != 0 || raw[10] != 15 || raw[11] != 0)
 		return -1;
@@ -164,13 +164,18 @@ int rubens_set_otp_lsc(unsigned int w, unsigned int h,
 
 const uint32_t *rubens_sensor_dm(unsigned int w, unsigned int h)
 {
-	unsigned int i;
+	int sensor = rubens_sensor_index(w, h);
 
-	for (i = 0; i < sizeof(rubens_tuning_table) / sizeof(rubens_tuning_table[0]); i++) {
-		if (rubens_tuning_table[i].width == w && rubens_tuning_table[i].height == h)
-			return rubens_tuning_table[i].dm;
-	}
-	return NULL;
+	return sensor < 0 ? NULL : rubens_tuning_table[sensor].dm;
+}
+
+int rubens_init_meta(void *meta, size_t size)
+{
+	if (size < kXagaMetaBlobSize)
+		return -EINVAL;
+	memcpy(meta, kXagaMetaBlob, kXagaMetaBlobSize);
+	memset((uint8_t *)meta + kXagaMetaBlobSize, 0, size - kXagaMetaBlobSize);
+	return 0;
 }
 
 static uint32_t rubens_pack_s13_pair(int32_t lo, int32_t hi)
@@ -178,21 +183,44 @@ static uint32_t rubens_pack_s13_pair(int32_t lo, int32_t hi)
 	return ((uint32_t)(lo & 0x1fff)) | (((uint32_t)(hi & 0x1fff)) << 16);
 }
 
-static unsigned int rubens_apply_tuning(uint8_t *meta, uint8_t *wb_lsci,
-					int *last_lsc_idx,
-					unsigned int w, unsigned int h,
-					unsigned int red, unsigned int blue)
+/* LSCI has four discrete tables. Express their three half-way boundaries
+ * in R/B space so the hysteresis stays independent of CCM anchor spacing.
+ * In particular the middle boundary is exactly ct2, near startup WB. */
+unsigned int rubens_lsc_slot(unsigned int sensor, unsigned int red,
+			     unsigned int blue, int previous)
 {
-	const struct rubens_sensor_tuning *t = NULL;
-	int sidx = rubens_sensor_index(w, h);
-	unsigned int i, lo = 0, hi = 0, lsc_idx = 2;
+	const struct rubens_ccm_ct *ccm;
+	const double margin = 1.01;
+	double rb;
+	unsigned int i;
+
+	if (sensor >= RUBENS_SENSOR_COUNT || !red || !blue)
+		return 2;
+	ccm = rubens_tuning_table[sensor].ccm;
+	rb = (double)red / blue;
+	for (i = 0; i + 1 < RUBENS_LSC_CT_NUM; ++i) {
+		double pos = (i + 0.5) * (RUBENS_CCM_CT_NUM - 1) / (RUBENS_LSC_CT_NUM - 1);
+		unsigned int lo = (unsigned int)pos;
+		double a = (double)ccm[lo].rgain / ccm[lo].bgain;
+		double b = (double)ccm[lo + 1].rgain / ccm[lo + 1].bgain;
+		double boundary = a + (pos - lo) * (b - a);
+
+		if (previous >= 0 && previous < (int)RUBENS_LSC_CT_NUM)
+			boundary *= previous <= (int)i ? margin : 1.0 / margin;
+		if (rb < boundary || (a == b && rb == boundary))
+			break;
+	}
+	return i;
+}
+
+static unsigned int rubens_apply_tuning(uint8_t *meta, int last_lsc_idx,
+					unsigned int sidx, unsigned int red, unsigned int blue)
+{
+	const struct rubens_sensor_tuning *t = &rubens_tuning_table[sidx];
+	unsigned int i, lo = 0, hi = 0, lsc_idx;
 	double rb, r0, r1, frac = 0.0;
 	int32_t m[9];
 	uint32_t packed[6];
-
-	if (sidx < 0)
-		return lsc_idx;
-	t = &rubens_tuning_table[sidx];
 
 	if (red && blue) {
 		rb = (double)red / (double)blue;
@@ -233,30 +261,9 @@ static unsigned int rubens_apply_tuning(uint8_t *meta, uint8_t *wb_lsci,
 	packed[4] = rubens_pack_s13_pair(m[6], m[7]);
 	packed[5] = (uint32_t)(m[8] & 0x1fff);
 
-	/* Map 5-point CCM position (0..4) to the 4-slot LSCI table (0..3). */
-	{
-		double pos = (double)lo + frac;
-		double scaled = pos * ((double)(RUBENS_LSC_CT_NUM - 1) /
-				       (double)(RUBENS_CCM_CT_NUM - 1));
-		int idx = (int)(scaled + 0.5);
-		if (idx < 0)
-			idx = 0;
-		else if (idx >= (int)RUBENS_LSC_CT_NUM)
-			idx = (int)RUBENS_LSC_CT_NUM - 1;
-		lsc_idx = (unsigned int)idx;
-	}
-
-	{
-		const uint8_t *lsci_src = g_otp_lsci_valid[sidx] ?
-					  g_otp_lsci[sidx][lsc_idx] :
-					  t->lsci[lsc_idx];
-		memcpy(meta + RUBENS_LSCI_OFFSET, lsci_src, RUBENS_LSCI_SIZE);
-		if (wb_lsci && (!last_lsc_idx || *last_lsc_idx != (int)lsc_idx)) {
-			memcpy(wb_lsci, lsci_src, RUBENS_LSCI_SIZE);
-			if (last_lsc_idx)
-				*last_lsc_idx = (int)lsc_idx;
-		}
-	}
+	lsc_idx = rubens_lsc_slot(sidx, red, blue, last_lsc_idx);
+	const uint8_t *lsci = g_otp_lsci_valid[sidx] ? g_otp_lsci[sidx][lsc_idx] : t->lsci[lsc_idx];
+	memcpy(meta + RUBENS_LSCI_OFFSET, lsci, RUBENS_LSCI_SIZE);
 	memcpy(meta + RUBENS_CCM_R1_OFF, packed, sizeof(packed));
 	memcpy(meta + RUBENS_CCM_R2_OFF, packed, sizeof(packed));
 	/* Patch DM (demosaic) meta copy: [0..12] = dm[0..12], [14..22] = dm[13..21]. */
@@ -292,9 +299,13 @@ struct session {
 	void *wb_va;
 	uint32_t mb_size;
 	void *mb_va;
-	unsigned int frame_no;
-	unsigned int seq;
+	uint32_t frame_no;
 	int last_lsc_idx;
+	struct {
+		uint32_t fd, size;
+		void *va;
+	} maps[2 * RUBENS_MAX_SLOTS];
+	unsigned int num_maps;
 };
 
 static unsigned g_sensor_w, g_sensor_h;
@@ -416,6 +427,7 @@ static void handle_create(const uint8_t *d, unsigned int len)
 			close(mb_fd);
 		return;
 	}
+	sess->last_lsc_idx = -1;
 	memcpy(&sess->wb_iova, d + 6, 8);
 	memcpy(&sess->wb_size, d + 18, 4);
 	memcpy(&sess->mb_size, d + 34, 4);
@@ -449,9 +461,10 @@ static void patch_plane1(void *wb, uint64_t wb_iova, unsigned cqsize,
 }
 
 static void patch_geo(void *wb, uint64_t wb_iova, unsigned cqsize,
-		      uint32_t w, uint32_t h)
+		      uint32_t w, uint32_t h, uint32_t stride, int half_crp)
 {
 	unsigned o;
+	uint32_t st = stride ? stride : w;
 
 	if (!w || !h)
 		return;
@@ -475,7 +488,7 @@ static void patch_geo(void *wb, uint64_t wb_iova, unsigned cqsize,
 			if (n >= 3) {
 				v[0] = w - 1;
 				v[1] = h - 1;
-				v[2] = w;
+				v[2] = st;
 			}
 			break;
 		case 0x542c0:
@@ -483,7 +496,7 @@ static void patch_geo(void *wb, uint64_t wb_iova, unsigned cqsize,
 			if (n >= 3) {
 				v[0] = w - 1;
 				v[1] = h / 2 - 1;
-				v[2] = w;
+				v[2] = st;
 			}
 			break;
 		case 0x52940:
@@ -500,7 +513,7 @@ static void patch_geo(void *wb, uint64_t wb_iova, unsigned cqsize,
 		case 0x93000:
 		case 0x53040:
 		case 0x93040:
-			v[0] = (w / 2 - 1) << 16;
+			v[0] = ((half_crp ? w / 2 : w) - 1) << 16;
 			v[1] = (h - 1) << 16;
 			break;
 		}
@@ -515,7 +528,7 @@ static void patch_servant(void *wb, uint64_t wb_iova, unsigned cqsize,
 		{0x34bf0, 1, 0x14},            {0x34ca0, 0, 0x1004e8},
 		{0x34de0, 0, 0x103d28},        {0x34ce0, 0, 0x8e878},
 		{0x34bc0, 0, 0x107568},        {0x34d20, 0, 0x96d68},
-		{0x345d0, 2, 0x107ec},
+		{0x345d0, 2, RUBENS_LSCI_OFFSET},
 		{0x54200, 3, 0x0},
 		{0x54bc0, 0, 0x107568},
 		{0x94200, 3, 0x0},
@@ -525,7 +538,7 @@ static void patch_servant(void *wb, uint64_t wb_iova, unsigned cqsize,
 		{0x74de0, 0, 0x103d28},        {0x74ce0, 0, 0x8e878},
 		{0x74bc0, 0, 0x107568},        {0x74d20, 0, 0x96d68},
 		/* Both banks read the lens-shading table at the same offset. */
-		{0x745d0, 2, 0x107ec},
+		{0x745d0, 2, RUBENS_LSCI_OFFSET},
 	};
 	uint64_t b[] = { b0, b1, b2, b3 };
 	unsigned o, k;
@@ -574,255 +587,157 @@ static void patch_servant(void *wb, uint64_t wb_iova, unsigned cqsize,
 	}
 }
 
-/* Map this frame's meta-input buffer (meta_inputs[0]) and use it as the
- * settings/arena VA.  The handler writes the blob into every meta buffer, so
- * whichever one this frame queued carries the arena; mapping its ccd_fd means
- * the composer does not depend on the caller passing a VA through the message
- * (that was the server's job with the ioctl interposer). */
-struct buf_map { uint32_t fd, size; void *va; };
-static struct buf_map g_meta_map[32];
-static unsigned int g_meta_nmap;
-static struct buf_map g_afo_map[32];
-static unsigned int g_afo_nmap;
-static uint32_t g_afo_bx, g_afo_by;
-
-static uint64_t meta_input_va(const uint8_t *fp, unsigned int fplen)
+/* One meta-input and one AFO mapping per slot. QBUF descriptors are
+ * borrowed, so only the mappings belong to the session. */
+static void *map_frame_buffer(struct session *s, uint32_t fd, uint32_t size)
 {
-#define map g_meta_map
-#define nmap g_meta_nmap
-	uint64_t iova;
-	uint32_t fd, size;
 	unsigned int i;
 
-	if (fplen < 0xa714)
-		return 0;
-	memcpy(&iova, fp + 0xa704, 8);	/* meta_inputs[0].buf.iova */
-	memcpy(&fd, fp + 0xa70c, 4);	/* .ccd_fd */
-	memcpy(&size, fp + 0xa710, 4);	/* .size */
-	if (!iova || !fd || fd == 0xffffffffu || size < kXagaMetaBlobSize) {
-		if (getenv("CAP_CCDLOG"))
-			logmsg("[xccd] meta in: iova=%llx fd=%u size=%x\n",
-			       (unsigned long long)iova, fd, size);
-		return 0;
+	if (!fd || fd == UINT32_MAX)
+		return NULL;
+	for (i = 0; i < s->num_maps; ++i)
+		if (s->maps[i].fd == fd)
+			return s->maps[i].size == size ? s->maps[i].va : NULL;
+	if (i == sizeof(s->maps) / sizeof(s->maps[0]))
+		return NULL;
+
+	void *va = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (va == MAP_FAILED) {
+		logmsg("[xccd] mmap fd=%u size=%x: %s\n", fd, size, strerror(errno));
+		return NULL;
 	}
-	for (i = 0; i < nmap; i++)
-		if (map[i].fd == fd)
-			return map[i].va ? (uint64_t)(uintptr_t)map[i].va : 0;
-	if (nmap == sizeof(map) / sizeof(map[0]))
-		return 0;
-	map[nmap].va = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-	if (map[nmap].va == MAP_FAILED) {
-		map[nmap].va = NULL;
-		return 0;
-	}
-	map[nmap].fd = fd;
-	map[nmap].size = size;
-	return (uint64_t)(uintptr_t)map[nmap++].va;
-#undef map
-#undef nmap
+	s->maps[i].va = va;
+	s->maps[i].fd = fd;
+	s->maps[i].size = size;
+	s->num_maps++;
+	return va;
 }
 
-static void patch_afo_header(const uint8_t *fp, unsigned int fplen,
-			     uint64_t meta)
+static void patch_afo_header(struct session *s, const uint8_t *fp, const uint8_t *meta)
 {
-	static int logged;
-#define map g_afo_map
-#define nmap g_afo_nmap
-	uint64_t iova;
-	uint32_t fd, size, bx = 0, by = 0, w, h, px, py;
-	unsigned int i;
+	uint32_t fd, size, w, h, px, py, bx, by;
+	uint32_t *header;
 
-	if (getenv("CAP_CCDLOG"))
-		logmsg("[xccd] afo enter meta=%llx fplen=%u\n",
-		       (unsigned long long)meta, fplen);
-	if (!meta || fplen < 0xa6de) {
-		if (getenv("CAP_CCDLOG"))
-			logmsg("[xccd] afo skip meta=%llx fplen=%u\n",
-			       (unsigned long long)meta, fplen);
+	memcpy(&fd, fp + 0xa6d6, sizeof(fd));
+	memcpy(&size, fp + 0xa6da, sizeof(size));
+	if (size < 0x18)
 		return;
-	}
-	memcpy(&iova, fp + 0xa6ce, 8);		/* meta_outputs[1].buf.iova */
-	memcpy(&fd, fp + 0xa6d6, 4);		/* .ccd_fd */
-	memcpy(&size, fp + 0xa6da, 4);		/* .size    */
-	if (!iova || !fd || fd == 0xffffffffu || size < 0x18) {
-		if (getenv("CAP_CCDLOG"))
-			logmsg("[xccd] afo skip2 iova=%llx fd=%u size=%x\n",
-			       (unsigned long long)iova, fd, size);
+
+	/* compose_frame restores af_param before every call. */
+	memcpy(&w, meta + 0x42e8 + 8, sizeof(w));
+	memcpy(&h, meta + 0x42e8 + 12, sizeof(h));
+	memcpy(&px, meta + 0x42e8 + 36, sizeof(px));
+	memcpy(&py, meta + 0x42e8 + 40, sizeof(py));
+	if (!px || !py)
 		return;
-	}
-
-	for (i = 0; i < nmap; i++)
-		if (map[i].fd == fd)
-			break;
-	if (i == nmap) {
-		void *va;
-
-		if (nmap == sizeof(map) / sizeof(map[0]))
-			return;
-		va = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-		if (va == MAP_FAILED) {
-			logmsg("[xccd] afo mmap fd=%u size=%x: %s\n",
-			       fd, size, strerror(errno));
-			return;
-		}
-		map[nmap].fd = fd;
-		map[nmap].size = size;
-		map[nmap].va = va;
-		i = nmap++;
-	}
-
-	{
-		/*
-		 * The kernel rewrites the meta-input buffer of every frame, so
-		 * the af_param block is only readable in the first one: cache
-		 * the grid and reuse it (it is fixed for the configuration).
-		 */
-		memcpy(&w, (const uint8_t *)meta + 0x42e8 + 8, 4);	/* roi.width */
-		memcpy(&h, (const uint8_t *)meta + 0x42e8 + 12, 4);	/* roi.height */
-		memcpy(&px, (const uint8_t *)meta + 0x42e8 + 36, 4);	/* blk_pixel_xnum */
-		memcpy(&py, (const uint8_t *)meta + 0x42e8 + 40, 4);	/* blk_pixel_ynum */
-		if (px && py && w && h) {
-			bx = w / px;
-			by = h / py;
-			g_afo_bx = bx;
-			g_afo_by = by;
-		} else {
-			bx = g_afo_bx;
-			by = g_afo_by;
-		}
-	}
-	if (!bx || !by || (uint64_t)bx * by * 32 > map[i].size - 0x14) {
-		if (getenv("CAP_CCDLOG"))
-			logmsg("[xccd] afo skip3 bx=%u by=%u size=%x w=%u h=%u px=%u py=%u\n",
-			       bx, by, map[i].size, w, h, px, py);
+	bx = w / px;
+	by = h / py;
+	if (!bx || !by || (uint64_t)bx * by > (size - 0x14) / 32)
 		return;
-	}
 
-	((uint32_t *)map[i].va)[0] = 1;		/* af_stats_enabled */
-	((uint32_t *)map[i].va)[1] = bx;	/* blk_num_x */
-	((uint32_t *)map[i].va)[2] = by;	/* blk_num_y */
-	if (!logged || getenv("CAP_CCDLOG")) {
-		logged = 1;
-		logmsg("[xccd] afo hdr fd=%u iova=%llx size=%x grid=%ux%u\n",
-		       fd, (unsigned long long)iova, size, bx, by);
-	}
-#undef map
-#undef nmap
+	header = map_frame_buffer(s, fd, size);
+	if (!header)
+		return;
+	header[0] = 1; /* af_stats_enabled */
+	header[1] = bx;
+	header[2] = by;
+	logmsg("[xccd] afo hdr fd=%u size=%x grid=%ux%u\n", fd, size, bx, by);
 }
 
 static void session_reset(void)
 {
-	unsigned int i;
-
-	for (i = 0; i < g_meta_nmap; i++)
-		if (g_meta_map[i].va && g_meta_map[i].va != MAP_FAILED)
-			munmap(g_meta_map[i].va, g_meta_map[i].size);
-	g_meta_nmap = 0;
-	for (i = 0; i < g_afo_nmap; i++)
-		if (g_afo_map[i].va && g_afo_map[i].va != MAP_FAILED)
-			munmap(g_afo_map[i].va, g_afo_map[i].size);
-	g_afo_nmap = 0;
-	g_afo_bx = g_afo_by = 0;
-	if (sess) {
-		if (sess->wb_va)
-			munmap(sess->wb_va, sess->wb_size);
-		if (sess->mb_va)
-			munmap(sess->mb_va, sess->mb_size);
-		free(sess);
-		sess = NULL;
-	}
+	if (!sess)
+		return;
+	for (unsigned int i = 0; i < sess->num_maps; ++i)
+		munmap(sess->maps[i].va, sess->maps[i].size);
+	if (sess->wb_va)
+		munmap(sess->wb_va, sess->wb_size);
+	if (sess->mb_va)
+		munmap(sess->mb_va, sess->mb_size);
+	free(sess);
+	sess = NULL;
 }
 
-static int compose_frame(struct session *s, const uint8_t *fp,
+static int compose_frame(struct session *s, uint8_t *fp,
 			 unsigned int fplen, uint32_t *cqsize, uint32_t *subsize)
 {
 	struct rubens_frame settings;
 	struct cq c;
 	unsigned int i;
-	uint64_t meta, wbi;
-	void *wbv;
-	uint32_t woff;
+	uint64_t wbi, meta_iova, aa, af, gi;
+	uint32_t woff, fd, size;
+	uint16_t ow, oh, gs;
+	uint8_t *meta, *wbv;
+	int geo = 0;
+	const struct cq_desc *tab;
+	const struct sub_desc *stab;
+	unsigned int ntab, nsub;
 
+	/* The last field read from this message is the meta-input size. */
 	if (!s || !s->wb_va || fplen < 0xa714 || frame_settings(fp, &settings))
+		return -1;
+	if (settings.sensor >= RUBENS_SENSOR_COUNT ||
+	    rubens_tuning_table[settings.sensor].width != g_sensor_w ||
+	    rubens_tuning_table[settings.sensor].height != g_sensor_h)
 		return -1;
 	memcpy(&woff, fp, sizeof(woff));
 	if (woff > s->wb_size || s->wb_size - woff < 0x10000)
 		return -1;
 	wbv = (uint8_t *)s->wb_va + woff;
 	wbi = s->wb_iova + woff;
-	meta = meta_input_va(fp, fplen);
+	memcpy(&meta_iova, fp + 0xa704, sizeof(meta_iova));
+	memcpy(&fd, fp + 0xa70c, sizeof(fd));
+	memcpy(&size, fp + 0xa710, sizeof(size));
+	if (!meta_iova || size < kXagaMetaBlobSize)
+		return -1;
+	meta = map_frame_buffer(s, fd, size);
 	if (!meta)
 		return -1;
 
-	/*
-	 * The server used to fill a "stats gate" in the per-frame message before
-	 * the composer read it:
-	 *   0x91c8/0x91d0 = AA descriptor VA / AA statistics iova
-	 *   0x91e0/0x91e8 = AF descriptor VA / AFO statistics iova
-	 *   0x9218, 0x30   = the settings blob VA
-	 * and the composer addressed the AA/AFO DMAs through those.  The
-	 * handler that replaced the server does not fill them, so do it here
-	 * from the same values the composition uses (meta_outputs[0/1]) - the
-	 * AF statistics DMA has to point at the AFO buffer, not at the meta
-	 * input buffer.
-	 */
-	if (fplen >= 0x9218 + 8 && meta) {
-		uint64_t aa = fplen >= 0xa6bc + 8 ?
-			*(const uint64_t *)(fp + 0xa6bc) : 0;
-		uint64_t af = fplen >= 0xa6ce + 8 ?
-			*(const uint64_t *)(fp + 0xa6ce) : 0;
+	/* Fill the statistics gate using the AA and AFO output addresses. */
+	memcpy(&aa, fp + 0xa6bc, sizeof(aa));
+	memcpy(&af, fp + 0xa6ce, sizeof(af));
+	const uint64_t meta_va = (uintptr_t)meta;
+	memset(fp + 0x91c8, 0, 4);
+	memcpy(fp + 0x91d0, &aa, sizeof(aa));
+	memset(fp + 0x91e0, 0, 4);
+	memcpy(fp + 0x91e8, &af, sizeof(af));
+	memcpy(fp + 0x9218, &meta_va, sizeof(meta_va));
+	memcpy(fp + 0x30, &meta_va, sizeof(meta_va));
 
-		*(uint32_t *)(fp + 0x91c8) = 0;	/* no descriptor override */
-		*(uint64_t *)(fp + 0x91d0) = aa;
-		*(uint32_t *)(fp + 0x91e0) = 0;
-		*(uint64_t *)(fp + 0x91e8) = af;
-		*(uint64_t *)(fp + 0x9218) = meta;
-		*(uint64_t *)(fp + 0x30) = meta;
-	}
+	/* The kernel clears the blob. Restore it around the LSCI window.
+	 * Both the coefficient descriptors and LSCI use the meta-input IOVA. */
+	const size_t tail = RUBENS_LSCI_OFFSET + RUBENS_LSCI_SIZE;
+	memcpy(meta, kXagaMetaBlob, RUBENS_LSCI_OFFSET);
+	memcpy(meta + tail, kXagaMetaBlob + tail, kXagaMetaBlobSize - tail);
+	s->last_lsc_idx = rubens_apply_tuning(meta, s->last_lsc_idx, settings.sensor,
+					      settings.red, settings.blue);
+	if (af)
+		patch_afo_header(s, fp, meta);
 
-	/* The kernel clears the metadata buffer after the first frame.
-	 * Copy kXagaMetaBlob around the LSCI window so rubens_apply_tuning()
-	 * writes the 32 KiB Rubens lens-shading table only once per frame. */
-	{
-		uint8_t *m = (uint8_t *)(uintptr_t)meta;
-		const size_t tail_off = RUBENS_LSCI_OFFSET + RUBENS_LSCI_SIZE;
-
-		memcpy(m, kXagaMetaBlob, RUBENS_LSCI_OFFSET);
-		memcpy(m + tail_off, kXagaMetaBlob + tail_off, kXagaMetaBlobSize - tail_off);
-		if (!s->frame_no)
-			s->last_lsc_idx = -1;
-		rubens_apply_tuning(m,
-				    (uint8_t *)wbv + 0x2000 + (RUBENS_LSCI_OFFSET - 0x10000),
-				    &s->last_lsc_idx,
-				    g_sensor_w, g_sensor_h, settings.red, settings.blue);
-	}
-	patch_afo_header(fp, fplen, meta);
-	if (!s->frame_no)
-		memcpy((uint8_t *)wbv + 0x2000, (const uint8_t *)meta + 0x10000, 0xb700);
-
-	int first = (s->frame_no == 0);
-	uint32_t ow = 0, oh = 0, gw = 0, gh = 0, gs = 0;
-	uint64_t gi = 0;
-	int geo = 0;
-	const struct cq_desc *tab;
-	const struct sub_desc *stab;
-	unsigned int ntab, nsub;
-
-	if (fplen >= 0x5170 + 4) {
-		ow = *(const uint16_t *)(fp + 0x5170);
-		oh = *(const uint16_t *)(fp + 0x5172);
-	}
-	/* The 3264x2448 table is named "fr" in the original data. */
+	int first = s->frame_no == 0;
+	memcpy(&ow, fp + 0x5170, sizeof(ow));
+	memcpy(&oh, fp + 0x5172, sizeof(oh));
+	memcpy(&gs, fp + 0x5174, sizeof(gs));
+	memcpy(&gi, fp + 0x4b62 + 0x618, sizeof(gi));
+	/* Allow preview size (1604/1600x1200) or full sensor size for Photo mode. */
 	if ((g_sensor_w == 4000 && g_sensor_h == 3000) ||
 	    (g_sensor_w == 2592 && g_sensor_h == 1952)) {
-		geo = g_sensor_w == 2592;
-		if (ow != (geo ? 1600u : 1604u) || oh != 1200)
+		unsigned int def_w = g_sensor_w == 2592 ? 1600u : 1604u;
+		int is_def = (ow == def_w && oh == 1200u);
+		int is_full = (ow == g_sensor_w && oh == g_sensor_h);
+		if (!is_def && !is_full)
 			return -1;
+		geo = (g_sensor_w == 2592) || is_full;
 		tab = first ? cq_desc_table_first : cq_desc_table;
 		ntab = first ? CQ_DESC_COUNT_FIRST : CQ_DESC_COUNT;
 		stab = first ? sub_desc_table_first : sub_desc_table;
 		nsub = first ? SUB_DESC_COUNT_FIRST : SUB_DESC_COUNT;
 	} else if (g_sensor_w == 3264 && g_sensor_h == 2448) {
+		if (!(ow == 1604u && oh == 1200u) &&
+		    !(ow == g_sensor_w && oh == g_sensor_h))
+			return -1;
+		geo = (ow == g_sensor_w && oh == g_sensor_h);
 		tab = first ? cq_desc_table_fr_first : cq_desc_table_fr;
 		ntab = first ? CQ_DESC_COUNT_fr_FIRST : CQ_DESC_COUNT_fr;
 		stab = first ? sub_desc_table_fr_first : sub_desc_table_fr;
@@ -840,7 +755,7 @@ static int compose_frame(struct session *s, const uint8_t *fp,
 
 	memcpy(chunk, fho_tmpl, 0x3c);
 	{
-		uint32_t fn = ++s->seq;
+		uint32_t fn = ++s->frame_no;
 
 		memcpy(chunk + 0x0c, &fn, 4);
 	}
@@ -848,7 +763,6 @@ static int compose_frame(struct session *s, const uint8_t *fp,
 		uint64_t v = wbi + 0xffc0;
 		memcpy(chunk + 4, &v, 8);
 	}
-	s->frame_no++;
 
 	/* leave 0xff80..0xffff for the kernel FHO info area */
 	cq_init(&c, wbv, wbi, 0xff00);
@@ -856,55 +770,62 @@ static int compose_frame(struct session *s, const uint8_t *fp,
 		const struct cq_desc *e = &tab[i];
 
 		if (e->kind == CQ_RELOC) {
-			uint64_t iova;
-			uint64_t min0 = fplen >= 0xa704 + 8 ?
-				*(const uint64_t *)(fp + 0xa704) : 0;
-
-			/* The coefficient tables are already in the meta-input
-			 * blob at their blob offsets; that buffer is mapped in
-			 * the camera's IOMMU domain.  The CCD servant
-			 * allocation is not (reading it faults larb12 port 4),
-			 * and the workbuf copy is only a fallback. */
-			if (min0)
-				iova = min0 + e->off;
-			else
-				iova = s->wb_iova + 0x2000 + (e->off - 0x10000);
-			if (cq_append_at(&c, e->reg, e->n, iova, e->flags))
-				return -1;
-		} else if (e->kind == CQ_LSCI) {
-			uint32_t v[8];
-			unsigned int k;
-
-			for (k = 0; k < e->n && k < 8; k++)
-				v[k] = e->vals[k];
-			v[0] = (uint32_t)(s->wb_iova + 0x2000 + (0x107ec - 0x10000));
-			if (cq_append(&c, e->reg, v, e->n, e->flags))
+			if (cq_append_at(&c, e->reg, e->n, meta_iova + e->off, e->flags))
 				return -1;
 		} else if (rubens_append(&c, e->reg, e->vals, e->n, e->flags,
 					 g_sensor_w, g_sensor_h, &settings)) {
 			return -1;
 		}
 	}
-	{
-		const unsigned char *f = fp + 0x516c;
-
-		gw = *(const uint16_t *)(f + 4);
-		gh = *(const uint16_t *)(f + 6);
-		gs = *(const uint16_t *)(f + 8);
-		gi = *(const uint64_t *)(fp + 0x4b62 + 0x618);
-		if (gw && gh && gi)
-			patch_plane1(wbv, wbi, cq_desc_size(&c),
-				     gi + (uint64_t)(gs ? gs : gw) * gh);
-		logmsg("[xccd] plane1 gw=%u gh=%u gs=%u gi=%llx\n", gw, gh, gs,
-		       (unsigned long long)gi);
+	if (ow && oh && gi)
+		patch_plane1(wbv, wbi, cq_desc_size(&c), gi + (uint64_t)(gs ? gs : ow) * oh);
+	patch_servant(wbv, wbi, cq_desc_size(&c), aa, af, meta_iova, gi);
+	if (geo && ow && oh)
+		patch_geo(wbv, wbi, cq_desc_size(&c), ow, oh, gs,
+			  settings.sensor != RUBENS_SENSOR_S5K4H7);
+	/* Xaga's >=2560-wide 2-pixel CQs (s1440/s2610/4k/46) route through
+	 * DRZH2N_R3/R4 (0x52740/0x527c0) at half output size and flip
+	 * 0x50008 (0x1e05f -> 0x1e65f) and 0x50064 (0x30 -> 0x50). */
+	int need_r34 = geo && ow >= 2560u &&
+		       ((g_sensor_w == 4000 && g_sensor_h == 3000) ||
+			(g_sensor_w == 2592 && g_sensor_h == 1952));
+	if (need_r34) {
+		uint32_t in_sz = (oh << 16) | ow;
+		uint32_t half_sz = ((oh / 2) << 16) | (ow / 2);
+		uint32_t r3[9] = { 0x20217u, in_sz, half_sz, 0u, 0x40000u,
+				   0u, 0x40000u, 0x80000u, 0x80000u };
+		uint32_t r4[9] = { 0x20207u, in_sz, half_sz, 0u, 0x20000u,
+				   0u, 0x40000u, 0x80000u, 0x80000u };
+		if (cq_append(&c, 0x2740u, r3, 9, 0x5u) ||
+		    cq_append(&c, 0x27c0u, r4, 9, 0x5u))
+			return -1;
 	}
-	patch_servant(wbv, wbi, cq_desc_size(&c),
-		      fplen >= 0xa6ce ? *(const uint64_t *)(fp + 0xa6bc) : 0,
-		      fplen >= 0xa6ce ? *(const uint64_t *)(fp + 0xa6ce) : 0,
-		      fplen >= 0xa704 ? *(const uint64_t *)(fp + 0xa704) : 0,
-		      fplen >= 0x4b6a + 0x618 ? *(const uint64_t *)(fp + 0x4b62 + 0x618) : 0);
-	if (geo && gw && gh)
-		patch_geo(wbv, wbi, cq_desc_size(&c), gw, gh);
+	if (getenv("CAP_CCDLOG") && s->frame_no == 1) {
+		unsigned o, cqsz = cq_desc_size(&c);
+		for (o = 0; o + 12 <= cqsz; o += 12) {
+			unsigned ctrl, reg, n, k;
+			uint64_t io;
+			const uint32_t *v;
+			memcpy(&ctrl, (char *)wbv + o, 4);
+			memcpy(&io, (char *)wbv + o + 4, 8);
+			if ((ctrl & 0x6000000) == 0x6000000)
+				break;
+			reg = (ctrl & 0xffff) | (((ctrl >> 27) & 0x1f) << 16);
+			n = ((ctrl >> 16) & 0x1ff) + 1;
+			if (io < wbi || io - wbi + 4 * n > 0x10000)
+				continue;
+			if (reg != 0x52540 && reg != 0x525c0 && reg != 0x52940 &&
+			    reg != 0x52980 && reg != 0x53000 && reg != 0x53040 &&
+			    reg != 0x54200 && reg != 0x54210 && reg != 0x542b0 &&
+			    reg != 0x542c0 && reg != 0x52508 && reg != 0x5250c)
+				continue;
+			v = (const uint32_t *)((const char *)wbv + (io - wbi));
+			logmsg("[xccd] cq 0x%05x n=%u:", reg, n);
+			for (k = 0; k < n && k < 9; k++)
+				logmsg(" %x", v[k]);
+			logmsg("\n");
+		}
+	}
 	if (cq_end(&c))
 		return -1;
 	*cqsize = cq_desc_size(&c);
@@ -923,6 +844,24 @@ static int compose_frame(struct session *s, const uint8_t *fp,
 				return -1;
 			continue;
 		}
+		if (need_r34 && e->flags == 0x5u && e->reg == 0x0u && e->n >= 3) {
+			uint32_t v[8];
+			for (unsigned int k = 0; k < e->n && k < 8; k++)
+				v[k] = e->vals[k];
+			v[2] = 0x1e65fu;
+			if (cq_append(&c, e->reg, v, e->n, e->flags))
+				return -1;
+			continue;
+		}
+		if (need_r34 && e->flags == 0x5u && e->reg == 0x60u && e->n >= 2) {
+			uint32_t v[20];
+			for (unsigned int k = 0; k < e->n && k < 20; k++)
+				v[k] = e->vals[k];
+			v[1] = 0x50u;
+			if (cq_append(&c, e->reg, v, e->n, e->flags))
+				return -1;
+			continue;
+		}
 		if (rubens_append(&c, e->reg, e->vals, e->n, e->flags,
 					 g_sensor_w, g_sensor_h, &settings))
 			return -1;
@@ -936,13 +875,13 @@ static int compose_frame(struct session *s, const uint8_t *fp,
 static void handle_frame(const uint8_t *d, unsigned int len, uint32_t handler_id)
 {
 	uint32_t off = 0, flen = 0, cqsize = 0, subsize = 0;
-	const uint8_t *fp = NULL;
+	uint8_t *fp = NULL;
 
 	if (len >= 14) {
 		memcpy(&off, d + 6, 4);
 		memcpy(&flen, d + 10, 4);
 		if (sess && sess->mb_va && off <= sess->mb_size && flen <= sess->mb_size - off)
-			fp = (const uint8_t *)sess->mb_va + off;
+			fp = (uint8_t *)sess->mb_va + off;
 	}
 	if (fp && compose_frame(sess, fp, flen, &cqsize, &subsize) == 0)
 		logmsg("[xccd] frame %u: cq %u bytes, sub %u bytes\n",

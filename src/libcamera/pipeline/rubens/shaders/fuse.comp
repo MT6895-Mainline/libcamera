@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+#version 450
+
+// One invocation owns one NV12 chroma sample and its four luma samples.
+// Gather overlapping tiles so there are no atomic updates or workgroup races.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(std430, binding = 0) readonly buffer Burst {
+	uint packed[];
+};
+layout(std430, binding = 1) readonly buffer Alignment {
+	float winY[128];
+	float winUV[64];
+	ivec2 origins[];
+};
+layout(std430, binding = 2) writeonly buffer Result {
+	float planes[];
+};
+layout(push_constant) uniform Params {
+	ivec2 size;
+	int stride;
+	int tile;
+	ivec2 grid;
+	int alternatives;
+	float invThreshold;
+} p;
+
+float sampleAt(int i)
+{
+	return float((packed[i >> 2] >> ((i & 3) * 8)) & 255u);
+}
+
+vec4 luma(int i)
+{
+	return vec4(sampleAt(i), sampleAt(i + 1),
+		    sampleAt(i + p.stride), sampleAt(i + p.stride + 1));
+}
+
+vec2 chroma(int i)
+{
+	return vec2(sampleAt(i), sampleAt(i + 1));
+}
+
+void main()
+{
+	ivec2 q = ivec2(gl_GlobalInvocationID.xy) * 2;
+	if (any(greaterThanEqual(q, p.size)))
+		return;
+
+	int yBytes = p.stride * p.size.y;
+	int frameBytes = yBytes + yBytes / 2;
+	vec4 reference = luma(q.y * p.stride + q.x);
+	vec2 refUV = chroma(yBytes + (q.y / 2) * p.stride + q.x);
+	vec4 sumY = vec4(0), weightY = vec4(0);
+	vec2 sumUV = vec2(0);
+	float weightUV = 0.0;
+
+	// The last tile is clamped to the edge. It can overlap two predecessors.
+	int pitch = p.tile / 2;
+	ivec2 first = max(q / pitch - 1, ivec2(0));
+	ivec2 last = mix(q / pitch, p.grid - 1, greaterThanEqual(q, p.size - p.tile));
+	for (int y = first.y; y <= last.y; ++y) {
+		for (int x = first.x; x <= last.x; ++x) {
+			ivec2 local = q - min(ivec2(x, y) * pitch, p.size - p.tile);
+			int index = (y * p.grid.x + x) * p.alternatives;
+			vec4 mY = reference, mW = vec4(1);
+			vec2 mUV = refUV;
+			float mWUV = 1.0;
+			for (int a = 0; a < p.alternatives; ++a) {
+				int start = (a + 1) * frameBytes;
+				ivec2 pos = origins[index + a] + local;
+				vec4 value = luma(start + pos.y * p.stride + pos.x);
+				vec4 d = (value - reference) * p.invThreshold;
+				d *= d;
+				vec4 w = 1.0 / (1.0 + d * d);
+				mY += value * w;
+				mW += w;
+				float uvWeight = dot(w, vec4(0.25));
+				int uv = start + yBytes + (pos.y / 2) * p.stride + (pos.x & ~1);
+				mUV += chroma(uv) * uvWeight;
+				mWUV += uvWeight;
+			}
+			vec2 wx = vec2(winY[local.x], winY[local.x + 1]);
+			vec2 wy = vec2(winY[local.y], winY[local.y + 1]);
+			vec4 hann = wx.xyxy * wy.xxyy;
+			float hannUV = winUV[local.x / 2] * winUV[local.y / 2];
+			sumY += (mY / mW) * hann;
+			weightY += hann;
+			sumUV += (mUV / mWUV) * hannUV;
+			weightUV += hannUV;
+		}
+	}
+
+	vec4 result = clamp(sumY / max(weightY, vec4(1e-6)) * (1.0 / 255.0), 0.0, 1.0);
+	int i = q.y * p.size.x + q.x;
+	planes[i] = result.x;
+	planes[i + 1] = result.y;
+	planes[i + p.size.x] = result.z;
+	planes[i + p.size.x + 1] = result.w;
+	int area = p.size.x * p.size.y;
+	int uv = area + (q.y / 2) * (p.size.x / 2) + q.x / 2;
+	vec2 resultUV = sumUV / max(weightUV, 1e-6);
+	planes[uv] = resultUV.x;
+	planes[uv + area / 4] = resultUV.y;
+}

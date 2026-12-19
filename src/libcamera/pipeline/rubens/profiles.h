@@ -5,7 +5,7 @@
  * Sony cameras need the two-pixel ISP program. Main AF verifies phase estimates with contrast.
  */
 static const RubensCameraInfo rubensCameras[] = {
-	{ "Main (IMX582)", 0, 0, { 1604, 1200 }, { 4000, 3000 }, 2, false, true, true, 1488 },
+	{ "Main (IMX582)", 0, 0, { 1604, 1200 }, { 4000, 3000 }, 2, false, true, true },
 	{ "Front (IMX596)", 1, 0, { 1600, 1200 }, { 2592, 1952 }, 2, true, false },
 	{ "Macro (GC02M1)", 2, 0, { 1600, 1200 }, { 1600, 1200 }, 2, false, false },
 	{ "Ultra Wide (S5K4H7)", 3, 0, { 1604, 1200 }, { 3264, 2448 }, 2, false, false },

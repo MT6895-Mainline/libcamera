@@ -208,7 +208,10 @@ int rubens_append(struct cq *cq, unsigned int reg,
 	const struct rubens_sensor_geo *geo = rubens_geo_for(frame->sensor);
 	const int sony = geo && geo->sony;
 	const int scaler = base == 0x52540 || base == 0x525c0;
-	if (!sony && (!scaler || (frame->width == w && frame->height == h)))
+	const unsigned int out_w = frame->out_w ? frame->out_w : (geo ? geo->out_w : 1604u);
+	const unsigned int out_h = frame->out_h ? frame->out_h : 1200u;
+	const int default_out = geo && out_w == geo->out_w && out_h == 1200u;
+	if (!sony && (!scaler || (frame->width == w && frame->height == h && default_out)))
 		return cq_append(cq, reg, src, n, flags);
 	if (n > sizeof(words) / sizeof(words[0]))
 		return -1;
@@ -216,16 +219,20 @@ int rubens_append(struct cq *cq, unsigned int reg,
 		words[i] = sony ? rubens_geometry_word(base + 4 * i, src[i], w, h, geo) : src[i];
 	if (scaler) {
 		struct xaga_crop crop = { frame->x, frame->y, frame->width, frame->height };
+		uint32_t expected = rubens_pair(1200u, 1604u);
+		uint32_t expected_ma = rubens_pair(1200u, 1600u);
 
-		if (n != 9 || words[2] != rubens_pair(1200, 1604))
+		if (n != 9 || (words[2] != expected && words[2] != expected_ma))
 			return -1;
 		words[1] = rubens_pair(h, w);
-		if (geo && geo->out_w == 1600u)
-			words[2] = rubens_pair(1200, 1600);
-		if (base == 0x52540)
+		words[2] = rubens_pair(out_h, out_w);
+		if (base == 0x52540) {
 			xaga_drzs8t_words(words, &crop);
-		else
+		} else {
 			xaga_drzh2n_words(words, &crop);
+			/* Stock 1:1 tables (desc_table_46.h / desc_table_macro.h) keep 0x20207. */
+			words[0] = 0x20207u;
+		}
 	}
 	return cq_append(cq, reg, words, n, flags);
 }

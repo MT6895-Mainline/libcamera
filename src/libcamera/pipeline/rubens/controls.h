@@ -13,6 +13,7 @@
 #include <libcamera/geometry.h>
 
 #include "phase.h"
+#include "stats.h"
 
 namespace libcamera {
 
@@ -46,9 +47,10 @@ public:
 	}
 	void apply(const ControlList &controls, const Rectangle &window);
 	void update(const uint8_t *nv12, size_t length, const Size &size,
-		    unsigned int stride, const Rectangle &crop);
+		    unsigned int stride, const Rectangle &crop,
+		    std::array<unsigned int, 2> appliedGains, const RubensStats &stats = {});
 	bool meter(const uint8_t *y, unsigned int stride, const Size &size,
-		   double lineNs, int &lines, int &gain);
+		   double lineNs, int &lines, int &gain, const RubensStats &stats = {});
 	void metadata(ControlList &md) const;
 
 	bool hasFocus() const { return !lensDevice_.empty(); }
@@ -66,7 +68,10 @@ private:
 	void finish();
 	float dioptres() const;
 	double measure(const uint8_t *y, unsigned int stride, const Rectangle &region);
-	void balance(const uint8_t *nv12, unsigned int stride, const Size &size);
+	void balance(const uint8_t *nv12, unsigned int stride, const Size &size,
+		     std::array<unsigned int, 2> applied, const RubensStats &stats);
+	std::optional<std::array<double, 2>> imageCast(const uint8_t *nv12, unsigned int stride,
+						      const Size &size) const;
 
 	double pdafSlopeAt(const Rectangle &window) const;
 	Rectangle window_;
@@ -106,6 +111,7 @@ private:
 	double first_ = -1;
 	double reference_ = 0;
 	double score_ = 0;
+	bool afo_ = false;
 	std::vector<int> plan_;
 	size_t step_ = 0;
 	bool refining_ = false;
@@ -114,8 +120,9 @@ private:
 	int minGain_ = 1024;
 	int maxGain_ = 1024;
 	bool awb_ = true;
+	bool aao_ = false;
 	double neutralRadius_ = 0.10;
-	unsigned int wbWait_ = 0;
+	std::array<int, 2> wbDirection_{};
 	std::array<double, 2> factory_{ 832., 908. };
 	std::array<double, 2> gains_{};
 };

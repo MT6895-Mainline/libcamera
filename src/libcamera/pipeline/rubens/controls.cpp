@@ -137,16 +137,16 @@ void RubensControls::describe(MediaDevice *media, unsigned int sensor, const Siz
 			bool ok = true;
 			double peakL = 0, peakR = 0;
 			for (size_t i = 0; i < 80; ++i) {
-				double gl = u16le(80 + i);
-				double gr = u16le(160 + i);
-				if (gl < 100 || gl > 2048 || gr < 100 || gr > 2048) {
+				double left = u16le(80 + i);
+				double right = u16le(160 + i);
+				if (left < 100 || left > 2048 || right < 100 || right > 2048) {
 					ok = false;
 					break;
 				}
-				peakL = std::max(peakL, gl);
-				peakR = std::max(peakR, gr);
+				peakL = std::max(peakL, left);
+				peakR = std::max(peakR, right);
 			}
-			if (ok && peakL > 0 && peakR > 0) {
+			if (ok) {
 				/* Keep centre gain ~= 1.0 and flatten corner vignetting. */
 				double ref = 0.5 * (peakL + peakR);
 				for (size_t i = 0; i < 80; ++i) {
@@ -200,9 +200,10 @@ void RubensControls::start()
 	settle_ = 2;
 	metering_ = controls::AfMeteringAuto;
 	gains_ = factory_;
-	wbWait_ = 11;
+	wbDirection_ = {};
 	window_ = {};
 	score_ = reference_ = 0;
+	afo_ = aao_ = false;
 	mode_ = controls::AfModeContinuous;
 	pause_ = controls::AfPauseStateRunning;
 	if (!hasFocus())
@@ -418,8 +419,10 @@ void RubensControls::apply(const ControlList &ctl, const Rectangle &window)
 		ae_ = *enable;
 	else if (ctl.get(controls::ExposureTime) || ctl.get(controls::AnalogueGain))
 		ae_ = false;
-	if (auto enable = ctl.get(controls::AwbEnable))
+	if (auto enable = ctl.get(controls::AwbEnable); enable && *enable != awb_) {
 		awb_ = *enable;
+		wbDirection_ = {};
+	}
 	if (!lens_.isValid())
 		return;
 
@@ -616,7 +619,7 @@ void RubensControls::focus(double value)
  * register writes to reach the output. Choose 10/20/30 ms shutters under
  * 50 Hz lighting before increasing gain further. */
 bool RubensControls::meter(const uint8_t *y, unsigned int stride, const Size &size,
-			    double lineNs, int &lines, int &gain)
+			    double lineNs, int &lines, int &gain, const RubensStats &stats)
 {
 	if (!ae_ || lineNs <= 0 || stride < size.width)
 		return false;
@@ -624,19 +627,24 @@ bool RubensControls::meter(const uint8_t *y, unsigned int stride, const Size &si
 		--settle_;
 		return false;
 	}
-	uint64_t sum = 0;
-	unsigned int count = 0;
-	for (unsigned int v = 0; v < size.height; v += 8)
-		for (unsigned int u = 0; u < size.width; u += 8) {
-			unsigned int weight = (u >= size.width / 4 && u < size.width * 3 / 4 &&
-					       v >= size.height / 4 && v < size.height * 3 / 4) ? 2 : 1;
-			sum += weight * y[v * stride + u];
-			count += weight;
-		}
-	if (!count)
-		return false;
-	const double mean = double(sum) / count;
-	const double error = std::log2(92. / std::max(1., mean - 21.));
+	double error;
+	if (stats.exposureError) {
+		error = *stats.exposureError;
+	} else {
+		uint64_t sum = 0;
+		unsigned int count = 0;
+		for (unsigned int v = 0; v < size.height; v += 8)
+			for (unsigned int u = 0; u < size.width; u += 8) {
+				unsigned int weight = (u >= size.width / 4 && u < size.width * 3 / 4 &&
+						       v >= size.height / 4 && v < size.height * 3 / 4) ? 2 : 1;
+				sum += weight * y[v * stride + u];
+				count += weight;
+			}
+		if (!count)
+			return false;
+		const double mean = double(sum) / count;
+		error = std::log2(92. / std::max(1., mean - 21.));
+	}
 	if (std::abs(error) < 0.10)
 		return false;
 	const double period = 1e7 / lineNs;
@@ -644,14 +652,22 @@ bool RubensControls::meter(const uint8_t *y, unsigned int stride, const Size &si
 	double shutter = total / minGain_;
 	if (shutter >= period)
 		shutter = std::min(3., std::floor(shutter / period)) * period;
-	int nextLines = std::max(6, int(std::lround(shutter)));
+	/* All four Rubens sensors round odd exposure requests up to the
+	 * next even line. Use the accepted shutter for gain and AE settling. */
+	int nextLines = (std::max(6, int(std::lround(shutter))) + 1) & ~1;
 	int nextGain = std::clamp(int(std::lround(total / nextLines)), minGain_, maxGain_);
 	if (lines == nextLines && gain == nextGain)
 		return false;
+	/* A large exposure step changes which patches are usable for AWB.
+	 * Don't carry evidence from the old exposure across that transition. */
+	const double before = lines * double(gain);
+	const double after = nextLines * double(nextGain);
+	if (std::max(before, after) > 1.25 * std::min(before, after))
+		wbDirection_ = {};
 	lines = nextLines;
 	gain = nextGain;
 	settle_ = 2;
-	LOG(Rubens, Debug) << "AE mean " << mean << " lines " << lines << " gain " << gain;
+	LOG(Rubens, Debug) << "AE error (EV) " << error << " lines " << lines << " gain " << gain;
 	return true;
 }
 
@@ -660,22 +676,18 @@ bool RubensControls::meter(const uint8_t *y, unsigned int stride, const Size &si
  * shadows, clipped highlights and saturated objects are poor references.
  * Only the RAW gains change, so black stays black and the ISP sees the
  * correction before its tone curve. */
-void RubensControls::balance(const uint8_t *nv12, unsigned int stride, const Size &size)
+std::optional<std::array<double, 2>>
+RubensControls::imageCast(const uint8_t *nv12, unsigned int stride, const Size &size) const
 {
-	if (wbWait_) {
-		--wbWait_;
-		return;
-	}
-	/* Eight capture buffers can be in flight. Measure the effect of the
-	 * previous adjustment before closing the loop again. */
-	wbWait_ = 10;
 	const uint8_t *uv = nv12 + stride * size.height;
 	double total = 0, sumU = 0, sumV = 0;
+	unsigned int samples = 0;
 
 	for (unsigned int y = 0; y + 3 < size.height; y += 12) {
 		const uint8_t *row = uv + y / 2 * stride;
 		const uint8_t *luma = nv12 + y * stride;
 		for (unsigned int x = 0; x + 3 < size.width; x += 12) {
+			++samples;
 			const uint8_t *p = row + x;
 			double level = (luma[x] + luma[x + 2] + luma[x + 2 * stride] +
 					luma[x + 2 * stride + 2]) / 4.;
@@ -686,33 +698,76 @@ void RubensControls::balance(const uint8_t *nv12, unsigned int stride, const Siz
 			double scale = std::max(level - 16., 64.);
 			u /= scale;
 			v /= scale;
-			double chroma2 = u * u + v * v;
-			if (chroma2 > 0.20)
+			/* Taper to zero so a large coloured surface cannot outweigh
+			 * a small set of neutral patches through sheer area. */
+			double sat = (u * u + v * v) / (4 * neutralRadius_ * neutralRadius_);
+			if (sat >= 1.)
 				continue;
-			double sat = chroma2 / (neutralRadius_ * neutralRadius_);
-			double weight = 1. / (1. + sat * sat);
+			double weight = (1. - sat) * (1. - sat);
+			weight *= std::min(1., (level - 44.) / 36.);
 			sumU += weight * u;
 			sumV += weight * v;
 			total += weight;
 		}
 	}
-	if (total < 48)
-		return;
+	/* A few bright pixels in an otherwise dark frame are unreliable. */
+	if (total < std::max(48., samples * 0.03))
+		return std::nullopt;
+	return std::array<double, 2>{ sumV / total, sumU / total };
+}
 
-	double error[] = { sumV / total, sumU / total };
+void RubensControls::balance(const uint8_t *nv12, unsigned int stride, const Size &size,
+			     std::array<unsigned int, 2> applied, const RubensStats &stats)
+{
+	if (!awb_) {
+		/* The lock may have been queued before the last auto frames returned. */
+		gains_ = { double(applied[0]), double(applied[1]) };
+		return;
+	}
+	/* Don't mix evidence from different colour spaces. With valid AAO
+	 * but too few neutral patches, hold WB until the scene changes. */
+	bool raw = stats.exposureError.has_value();
+	if (raw != aao_) {
+		wbDirection_ = {};
+		aao_ = raw;
+	}
+	auto cast = raw ? stats.cast : imageCast(nv12, stride, size);
+	if (!cast) {
+		wbDirection_ = {};
+		return;
+	}
+
 	for (unsigned int i = 0; i < 2; ++i) {
-		/* A weak calibration prior limits drift towards dominant scene colours. */
-		error[i] += 0.035 * std::log(gains_[i] / factory_[i]);
-		if (std::abs(error[i]) < 0.010)
+		/* Up to eight requests are in flight. Estimate an absolute target
+		 * from this frame's CQ gains, including the weak calibration prior.
+		 * Only the distance to that target drives the next request. */
+		const double error = (*cast)[i] + 0.035 * std::log(applied[i] / factory_[i]);
+		const double distance = std::log(applied[i] / gains_[i]) - (raw ? 1. : 1.2) * error;
+
+		/* Require consistent evidence for longer than the AE settling
+		 * interval. A narrower stop band avoids hunting near neutral. */
+		constexpr int persistence = 4;
+		int &votes = wbDirection_[i];
+		const int direction = distance > 0 ? 1 : -1;
+		if (votes * direction < 0)
+			votes = 0;
+		if (std::abs(distance) < (std::abs(votes) == persistence ? 0.006 : 0.018)) {
+			votes = 0;
 			continue;
-		double delta = std::clamp(-1.2 * error[i], -0.17, 0.20);
-		gains_[i] = std::clamp(gains_[i] * (1. + delta),
+		}
+		votes = std::clamp(votes + direction, -persistence, persistence);
+		if (std::abs(votes) < persistence)
+			continue;
+
+		const double step = std::clamp(0.15 * distance, -0.01, 0.01);
+		gains_[i] = std::clamp(gains_[i] * std::exp(step),
 				       factory_[i] * 0.70, factory_[i] * 1.65);
 	}
 }
 
 void RubensControls::update(const uint8_t *nv12, size_t length, const Size &size,
-			    unsigned int stride, const Rectangle &crop)
+			    unsigned int stride, const Rectangle &crop,
+			    std::array<unsigned int, 2> appliedGains, const RubensStats &stats)
 {
 	if (stride < size.width || size_t(stride) * size.height * 3 / 2 > length)
 		return;
@@ -720,13 +775,25 @@ void RubensControls::update(const uint8_t *nv12, size_t length, const Size &size
 		if (!phaseFresh_)
 			stable_ = 0;
 		phaseFresh_ = false;
-		const Rectangle output(size);
-		const Rectangle region = window_.transformedBetween(crop, output).boundedTo(output);
-		score_ = measure(nv12, stride, region);
+		/* AFO energy and image gradients use different scales. Pick one
+		 * at scan start. If AFO drops out, restart once on gradients. */
+		if (selectScan_)
+			afo_ = stats.contrast.has_value();
+		if (afo_ && !stats.contrast) {
+			afo_ = false;
+			reference_ = 0;
+			if (!plan_.empty())
+				beginScan(false);
+		}
+		if (afo_) {
+			score_ = *stats.contrast;
+		} else {
+			const Rectangle output(size);
+			score_ = measure(nv12, stride, window_.transformedBetween(crop, output).boundedTo(output));
+		}
 		focus(score_);
 	}
-	if (awb_)
-		balance(nv12, stride, size);
+	balance(nv12, stride, size, appliedGains, stats);
 }
 
 std::array<unsigned int, 2> RubensControls::colourGains() const
@@ -749,7 +816,7 @@ void RubensControls::metadata(ControlList &md) const
 		md.set(controls::AfWindows, { window_ });
 	if (lens_.isValid())
 		md.set(controls::LensPosition, dioptres());
-	md.set(controls::FocusFoM, static_cast<int32_t>(score_ * 10000.));
+	md.set(controls::FocusFoM, static_cast<int32_t>(std::min(score_ * 10000., double(INT32_MAX))));
 }
 
 } /* namespace libcamera */

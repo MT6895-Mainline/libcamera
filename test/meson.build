@@ -85,8 +85,10 @@ internal_non_parallel_tests = [
 ]
 
 if 'rubens' in pipelines
+    internal_tests += [{'name': 'rubens-awb', 'sources': ['rubens-awb.cpp']}]
+    internal_tests += [{'name': 'rubens-stats', 'sources': ['rubens-stats.cpp']}]
+    internal_tests += [{'name': 'rubens-photo', 'sources': ['rubens-photo.cpp']}]
     internal_non_parallel_tests += [{'name': 'rubens-denoise', 'sources': ['rubens-denoise.cpp']}]
-    internal_non_parallel_tests += [{'name': 'rubens-npu', 'sources': ['rubens-npu.cpp']}]
 endif
 
 foreach test : public_tests

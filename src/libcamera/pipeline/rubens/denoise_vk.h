@@ -24,6 +24,7 @@ public:
 	RubensVulkanDenoise(const RubensVulkanDenoise &) = delete;
 	RubensVulkanDenoise &operator=(const RubensVulkanDenoise &) = delete;
 
+	void start();
 	void reset();
 	bool process(int dmaFd, size_t totalBytes, const Size &size,
 		     unsigned int stride, uint64_t timestampNs,

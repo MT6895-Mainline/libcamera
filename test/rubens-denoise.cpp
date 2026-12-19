@@ -64,6 +64,13 @@ class RubensDenoiseTest : public Test
 		setenv("RUBENS_VULKAN_NR", "1", 1);
 		setenv("RUBENS_VULKAN_TONE", "0", 1);
 		RubensVulkanDenoise nr;
+		setenv("RUBENS_NR_BACKEND", "off", 1);
+		nr.start();
+		if (nr.process(fd_.get(), allocation, { width, height }, stride,
+			       33333333ULL, 640, 8192, 1024, true, pixels_))
+			return TestFail;
+		unsetenv("RUBENS_NR_BACKEND");
+		nr.start();
 		std::minstd_rand noise(42);
 		std::array<uint8_t, width> first;
 		for (unsigned int i = 0; i < 32; ++i) {
@@ -125,7 +132,9 @@ class RubensDenoiseTest : public Test
 		/* Exercise the default tone/sharpen/saturation pass as well. */
 		{
 			setenv("RUBENS_VULKAN_TONE", "1", 1);
+			setenv("RUBENS_NR_BACKEND", "vulkan", 1);
 			RubensVulkanDenoise toneNr;
+			toneNr.start();
 			{
 				DmaSyncer sync(fd_, DmaSyncer::SyncType::Write);
 				std::fill_n(pixels_, allocation, 0xa5);

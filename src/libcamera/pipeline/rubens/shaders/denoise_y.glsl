@@ -18,10 +18,11 @@ Row loadRow(int x, int y) {
     return Row(f16vec4(l, c.xyz), c, f16vec4(c.yzw, r));
 }
 
-void tap(f16vec4 v, f16vec4 c, float16_t space, inout f16vec4 sum, inout f16vec4 weights) {
+void tap(f16vec4 v, f16vec4 c, float16_t space, float16_t steep,
+         inout f16vec4 sum, inout f16vec4 weights) {
     f16vec4 d = v - c;
     f16vec4 u = min((d * float16_t(pc.yRange)) * d, float16_t(16.0));
-    f16vec4 w = exp(-(space + u * (float16_t(1.0) + float16_t(0.6) * u)));
+    f16vec4 w = exp(-(space + u * (float16_t(1.0) + steep * u)));
     sum += v * w;
     weights += w;
 }
@@ -30,24 +31,33 @@ f16vec4 bilateral(Row above, Row mid, Row below) {
     f16vec4 sum = mid.center, weights = f16vec4(1.0);
     float16_t nearSpace = float16_t(pc.ySpace);
     float16_t farSpace = float16_t(2.0 * pc.ySpace);
-    tap(above.left, mid.center, farSpace, sum, weights);
-    tap(above.center, mid.center, nearSpace, sum, weights);
-    tap(above.right, mid.center, farSpace, sum, weights);
-    tap(mid.left, mid.center, nearSpace, sum, weights);
-    tap(mid.right, mid.center, nearSpace, sum, weights);
-    tap(below.left, mid.center, farSpace, sum, weights);
-    tap(below.center, mid.center, nearSpace, sum, weights);
-    tap(below.right, mid.center, farSpace, sum, weights);
+    /* Use pure Gaussian falloff when history is cold so single-frame noise drops cleanly. */
+    const float16_t steep = float16_t(0.0);
+    tap(above.left, mid.center, farSpace, steep, sum, weights);
+    tap(above.center, mid.center, nearSpace, steep, sum, weights);
+    tap(above.right, mid.center, farSpace, steep, sum, weights);
+    tap(mid.left, mid.center, nearSpace, steep, sum, weights);
+    tap(mid.right, mid.center, nearSpace, steep, sum, weights);
+    tap(below.left, mid.center, farSpace, steep, sum, weights);
+    tap(below.center, mid.center, nearSpace, steep, sum, weights);
+    tap(below.right, mid.center, farSpace, steep, sum, weights);
     return mix(mid.center, sum / weights, float16_t(yStrength));
 }
 
 f16vec4 crossFilter(Row above, Row mid, Row below) {
     f16vec4 sum = mid.center, weights = f16vec4(1.0);
-    tap(above.center, mid.center, float16_t(0.0), sum, weights);
-    tap(mid.left, mid.center, float16_t(0.0), sum, weights);
-    tap(mid.right, mid.center, float16_t(0.0), sum, weights);
-    tap(below.center, mid.center, float16_t(0.0), sum, weights);
-    return mix(mid.center, sum / weights, float16_t(yStrength));
+    const float16_t steep = float16_t(0.8);
+    tap(above.center, mid.center, float16_t(0.0), steep, sum, weights);
+    tap(mid.left, mid.center, float16_t(0.0), steep, sum, weights);
+    tap(mid.right, mid.center, float16_t(0.0), steep, sum, weights);
+    tap(below.center, mid.center, float16_t(0.0), steep, sum, weights);
+    /* Suppress spatial blending across real edges on static tiles and let
+     * temporal EMA carry noise reduction without softening sharpness. */
+    f16vec4 grad = max(abs(mid.left - mid.right), abs(above.center - below.center));
+    f16vec4 gu = min((grad * float16_t(pc.yRange)) * grad, float16_t(16.0));
+    f16vec4 edgeKeep = smoothstep(float16_t(0.5), float16_t(3.5), gu);
+    f16vec4 eff = float16_t(yStrength) * (float16_t(1.0) - float16_t(0.85) * edgeKeep);
+    return mix(mid.center, sum / weights, eff);
 }
 
 /* Return the unmodified reference samples for chroma guidance. */

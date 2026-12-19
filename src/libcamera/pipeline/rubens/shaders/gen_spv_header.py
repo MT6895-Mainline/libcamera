@@ -12,9 +12,17 @@ from pathlib import Path
 
 
 def find_compiler():
-    env = os.environ.get("GLSLC")
-    if env and os.access(env, os.X_OK):
-        return env, "glslc"
+    override = os.environ.get("GLSLC")
+    if override:
+        path = shutil.which(override)
+        if not path:
+            sys.exit(f"error: invalid GLSLC executable: {override}")
+        return path, "glslang" if Path(path).name == "glslangValidator" else "glslc"
+    ndk = os.environ.get("ANDROID_NDK_HOME")
+    if ndk:
+        path = Path(ndk) / "shader-tools/linux-x86_64/glslc"
+        if os.access(path, os.X_OK):
+            return str(path), "glslc"
     for name, kind in (("glslc", "glslc"), ("glslangValidator", "glslang")):
         path = shutil.which(name)
         if path:
