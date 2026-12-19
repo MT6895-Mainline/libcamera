@@ -30,6 +30,13 @@ void loadBorder() {
     }
 }
 
+float16_t uvWeight(f16vec3 s, f16vec3 c, float16_t space, float16_t ky, float16_t kc) {
+    float16_t dyL = s.z - c.z;
+    f16vec2 dC = s.xy - c.xy;
+    float16_t u = min((dyL * ky) * dyL + dot(dC * kc, dC), float16_t(16.0));
+    return exp(-(space + u * (float16_t(1.0) + float16_t(0.6) * u)));
+}
+
 vec2 bilateral(int cx, int cy, f16vec3 c) {
     f16vec2 sum = c.xy;
     float16_t wsum = float16_t(1.0);
@@ -43,10 +50,7 @@ vec2 bilateral(int cx, int cy, f16vec3 c) {
             if (dx == 0 && dy == 0)
                 continue;
             f16vec3 s = sCurr[cy + dy][cx + dx];
-            float16_t dyL = s.z - c.z;
-            f16vec2 dC = s.xy - c.xy;
-            float16_t w = float16_t(1.0) /
-                (float16_t(1.0) + ds2 + float16_t(dx * dx) * ks + dyL * dyL * ky + dot(dC * kc, dC));
+            float16_t w = uvWeight(s, c, ds2 + float16_t(dx * dx) * ks, ky, kc);
             sum += s.xy * w;
             wsum += w;
         }
@@ -55,25 +59,32 @@ vec2 bilateral(int cx, int cy, f16vec3 c) {
     return mix(vec2(c.xy), vec2(sum / wsum), uvStrength);
 }
 
+vec2 crossFilterUV(f16vec3 c, f16vec3 l, f16vec3 r, f16vec3 u, f16vec3 d) {
+    float16_t ky = float16_t(pc.uvLuma);
+    float16_t kc = float16_t(pc.uvRange);
+    float16_t wl = uvWeight(l, c, float16_t(0.0), ky, kc);
+    float16_t wr = uvWeight(r, c, float16_t(0.0), ky, kc);
+    float16_t wu = uvWeight(u, c, float16_t(0.0), ky, kc);
+    float16_t wd = uvWeight(d, c, float16_t(0.0), ky, kc);
+    f16vec2 sum = c.xy + l.xy * wl + r.xy * wr + u.xy * wu + d.xy * wd;
+    float16_t wsum = float16_t(1.0) + wl + wr + wu + wd;
+    return mix(vec2(c.xy), vec2(sum / wsum), uvStrength);
+}
+
 uint filterUV(int cx, int cy, uint age, vec3 prev) {
     f16vec3 c = sCurr[cy][cx];
-    vec3 l = vec3(sCurr[cy][cx - 1]);
-    vec3 r = vec3(sCurr[cy][cx + 1]);
-    vec3 u = vec3(sCurr[cy - 1][cx]);
-    vec3 d = vec3(sCurr[cy + 1][cx]);
-    vec3 avg = (l + r + u + d + vec3(c)) * 0.2;
-    vec3 diff = abs(avg - prev);
-    float motion = max(max(diff.x, diff.y), diff.z);
+    f16vec3 lf = sCurr[cy][cx - 1];
+    f16vec3 rf = sCurr[cy][cx + 1];
+    f16vec3 uf = sCurr[cy - 1][cx];
+    f16vec3 df = sCurr[cy + 1][cx];
+    vec3 l = vec3(lf);
+    vec3 r = vec3(rf);
+    vec3 u = vec3(uf);
+    vec3 d = vec3(df);
 
-    vec2 spatial;
-    if (age >= 2u) {
-        vec3 grad = max(max(abs(l - r), abs(u - d)), 2.0 * abs(avg - vec3(c)));
-        float edge = max(max(grad.x, grad.y), 1.5 * grad.z);
-        float keep = smoothstep(2.3 * uvHi, 4.0 * uvHi, edge);
-        spatial = mix(vec2(c.xy), avg.xy, uvStrength * (1.0 - keep));
-    } else {
-        spatial = bilateral(cx, cy, c);
-    }
+    vec2 spatial = (age >= 2u) ? crossFilterUV(c, lf, rf, uf, df) : bilateral(cx, cy, c);
+    vec3 diff = abs(vec3(spatial, float(c.z)) - prev);
+    float motion = max(max(diff.x, diff.y), diff.z);
 
     vec2 center = vec2(c.xy);
     vec2 tolerance = min(abs(l.xy - center) + abs(r.xy - center),

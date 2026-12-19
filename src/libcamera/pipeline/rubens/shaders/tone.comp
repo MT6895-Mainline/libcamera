@@ -1,0 +1,88 @@
+#version 450
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
+
+/* Lightweight single-pass post-processing (black-point toe, gentle S-curve,
+ * anti-ringing detail sharpening and luma-protected chroma saturation).
+ * Runs from the clean denoised history buffer directly into the output buffer
+ * so tone adjustments never feed back into temporal EMA history. */
+layout(local_size_x = 8, local_size_y = 16) in;
+layout(std430, binding = 0) readonly buffer InDenoised { uint inWords[]; };
+layout(std430, binding = 1) writeonly buffer OutFrame { uint outWords[]; };
+
+layout(push_constant) uniform ToneParams {
+    int width;
+    int height;
+    int stride;
+    int uvOffset;       /* bytes */
+    float toe;          /* black-point haze trim in [0, 0.1] */
+    float lift;         /* subtle midtone lift to preserve perceived brightness */
+    float sStrength;    /* S-curve blend in [0, 1] */
+    float sharp;        /* unsharp detail gain */
+    float saturation;   /* chroma scale around 128 */
+} pc;
+
+vec4 unpackBytes(uint word) {
+    return unpackUnorm4x8(word) * 255.0;
+}
+
+void loadLumaRow(int x, int y, out vec4 left, out vec4 center, out vec4 right) {
+    int idx = (clamp(y, 0, pc.height - 1) * pc.stride + x) >> 2;
+    vec4 c = unpackBytes(inWords[idx]);
+    if (x + 4 > pc.width)
+        c.zw = c.yy;
+    float l = x == 0 ? c.x : float(inWords[idx - 1] >> 24);
+    float r = x + 4 >= pc.width ? c.w : float(inWords[idx + 1] & 255u);
+    left = vec4(l, c.xyz);
+    center = c;
+    right = vec4(c.yzw, r);
+}
+
+vec4 toneRow(vec4 above, vec4 left, vec4 center, vec4 right, vec4 below) {
+    /* 1. Anti-ringing unsharp mask with a small deadzone on clean denoised Y. */
+    vec4 avg = (left + right + above + below) * 0.25;
+    vec4 det = center - avg;
+    vec4 gate = smoothstep(vec4(0.8), vec4(3.0), abs(det));
+    vec4 lo = min(min(center, left), min(right, min(above, below)));
+    vec4 hi = max(max(center, left), max(right, max(above, below)));
+    vec4 sharpY = clamp(center + det * (pc.sharp * gate), lo, hi);
+
+    /* 2. Soft toe to remove lifted haze floor, gentle midtone lift, S-curve. */
+    vec4 x = clamp(sharpY * (1.0 / 255.0), vec4(0.0), vec4(1.0));
+    float invDen = 1.0 / max(1.0 - pc.toe, 1e-4);
+    x = clamp((x - pc.toe) * invDen, vec4(0.0), vec4(1.0));
+    vec4 m = x * (vec4(1.0) + pc.lift * (vec4(1.0) - x));
+    vec4 sc = m * m * (vec4(3.0) - vec4(2.0) * m);
+    return clamp(mix(m, sc, pc.sStrength) * 255.0, vec4(0.0), vec4(255.0));
+}
+
+void main() {
+    int x = int(gl_GlobalInvocationID.x) * 4;
+    int y = int(gl_GlobalInvocationID.y) * 2;
+    if (x >= pc.width || y >= pc.height)
+        return;
+
+    vec4 pL, pC, pR;
+    vec4 tL, tC, tR;
+    vec4 bL, bC, bR;
+    vec4 nL, nC, nR;
+    loadLumaRow(x, y - 1, pL, pC, pR);
+    loadLumaRow(x, y,     tL, tC, tR);
+    loadLumaRow(x, y + 1, bL, bC, bR);
+    loadLumaRow(x, y + 2, nL, nC, nR);
+
+    vec4 outTop = toneRow(pC, tL, tC, tR, bC);
+    vec4 outBot = toneRow(tC, bL, bC, bR, nC);
+    outWords[(y * pc.stride + x) >> 2] = packUnorm4x8(outTop * (1.0 / 255.0));
+    outWords[((y + 1) * pc.stride + x) >> 2] = packUnorm4x8(outBot * (1.0 / 255.0));
+
+    /* 3. Luma-protected chroma saturation around 128. */
+    int uvIdx = (pc.uvOffset + (y / 2) * pc.stride + x) >> 2;
+    vec4 uv = unpackBytes(inWords[uvIdx]);
+    vec4 ySum = tC + bC;
+    vec2 yMean = vec2(ySum.x + ySum.y, ySum.z + ySum.w) * 0.25;
+    vec2 mask = smoothstep(vec2(14.0), vec2(48.0), yMean) *
+                (vec2(1.0) - vec2(0.5) * smoothstep(vec2(210.0), vec2(250.0), yMean));
+    vec2 sEff = vec2(1.0) + (pc.saturation - 1.0) * mask;
+    vec4 uvOut = vec4(128.0) + (uv - vec4(128.0)) * vec4(sEff.xx, sEff.yy);
+    outWords[uvIdx] = packUnorm4x8(clamp(uvOut, vec4(0.0), vec4(255.0)) * (1.0 / 255.0));
+}

@@ -62,6 +62,7 @@ class RubensDenoiseTest : public Test
 	int run() override
 	{
 		setenv("RUBENS_VULKAN_NR", "1", 1);
+		setenv("RUBENS_VULKAN_TONE", "0", 1);
 		RubensVulkanDenoise nr;
 		std::minstd_rand noise(42);
 		std::array<uint8_t, width> first;
@@ -117,6 +118,35 @@ class RubensDenoiseTest : public Test
 			    !std::all_of(pixels_ + frameSize, pixels_ + allocation,
 					 [](uint8_t v) { return v == 0xa5; })) {
 				std::cerr << "Edge, NV12 layout or guard failed at frame " << i << std::endl;
+				return TestFail;
+			}
+		}
+
+		/* Exercise the default tone/sharpen/saturation pass as well. */
+		{
+			setenv("RUBENS_VULKAN_TONE", "1", 1);
+			RubensVulkanDenoise toneNr;
+			{
+				DmaSyncer sync(fd_, DmaSyncer::SyncType::Write);
+				std::fill_n(pixels_, allocation, 0xa5);
+				for (unsigned int y = 0; y < height; ++y) {
+					uint8_t *row = pixels_ + y * stride;
+					std::fill(row, row + width / 2, 32);
+					std::fill(row + width / 2, row + width, 160);
+				}
+				for (unsigned int y = height; y < height * 3 / 2; ++y)
+					for (unsigned int x = 0; x < width; ++x)
+						pixels_[y * stride + x] = x & 1 ? 152 : 104;
+			}
+			if (!toneNr.process(fd_.get(), allocation, { width, height }, stride,
+					    33333333ULL, 640, 2048, 1024, true, pixels_))
+				return TestFail;
+			DmaSyncer sync(fd_, DmaSyncer::SyncType::Read);
+			const uint8_t *row = pixels_ + (height / 2) * stride;
+			if (row[width - 1] - row[0] <= 128 ||
+			    !std::all_of(pixels_ + frameSize, pixels_ + allocation,
+					 [](uint8_t v) { return v == 0xa5; })) {
+				std::cerr << "Tone pass failed contrast or guard check" << std::endl;
 				return TestFail;
 			}
 		}

@@ -24,13 +24,13 @@ uint beginHistory() {
     uint state = reset ? 0u : prevWords[historyIndex()];
     sigma = reset ? vec2(8.0) : vec2((state >> 2) & 4095u, state >> 14) / 16.0;
 
-    /* Keep the gain curve as the prior. Wider thresholds stop high noise
-     * from repeatedly kicking a static tile back to the expensive path. */
-    vec2 scale = clamp(1.0 + (sigma - 8.0) * 0.086, 0.85, 2.0);
+    /* Keep the gain curve as the prior. Adapt motion thresholds modestly
+     * without letting texture-inflated noise estimates boost spatial blur. */
+    vec2 scale = clamp(1.0 + (sigma - 8.0) * 0.04, 0.85, 1.35);
     yHi = pc.yMotion * scale.x;
     uvHi = pc.uvMotion * scale.y;
-    yStrength = clamp(pc.yStrength + (sigma.x - 8.0) * 0.025, 0.18, 1.0);
-    uvStrength = clamp(pc.uvStrength + (sigma.y - 8.0) * 0.01, 0.55, 1.0);
+    yStrength = pc.yStrength;
+    uvStrength = pc.uvStrength;
     return state & 3u;
 }
 
@@ -44,7 +44,7 @@ void sampleNoise(bool moving, f16vec4 top, f16vec4 bottom,
     vec3 br = vec3(bottom.y, d);
     vec3 diff = abs((tl - tr) - (bl - br));
     diff = min(diff, 2.0 * max(abs(tl - br), abs(tr - bl)));
-    uvec2 noise = uvec2(min(vec2(diff.x, (diff.y + diff.z) * 0.5) + 0.5, vec2(63.0)));
+    uvec2 noise = uvec2(min(vec2(diff.x, (diff.y + diff.z) * 0.5) + 0.5, vec2(28.0)));
 
     /* At most 64 votes, and each noise sum fits in 12 bits (64 * 63). */
     atomicAdd(stats, uint(moving) | (noise.x << 7) | (noise.y << 19));

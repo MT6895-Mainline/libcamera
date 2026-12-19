@@ -20,23 +20,33 @@ Row loadRow(int x, int y) {
 
 void tap(f16vec4 v, f16vec4 c, float16_t space, inout f16vec4 sum, inout f16vec4 weights) {
     f16vec4 d = v - c;
-    f16vec4 w = float16_t(1.0) / (space + d * d * float16_t(pc.yRange));
+    f16vec4 u = min((d * float16_t(pc.yRange)) * d, float16_t(16.0));
+    f16vec4 w = exp(-(space + u * (float16_t(1.0) + float16_t(0.6) * u)));
     sum += v * w;
     weights += w;
 }
 
 f16vec4 bilateral(Row above, Row mid, Row below) {
     f16vec4 sum = mid.center, weights = f16vec4(1.0);
-    float16_t nearWeight = float16_t(1.0 + pc.ySpace);
-    float16_t farWeight = float16_t(1.0 + 2.0 * pc.ySpace);
-    tap(above.left, mid.center, farWeight, sum, weights);
-    tap(above.center, mid.center, nearWeight, sum, weights);
-    tap(above.right, mid.center, farWeight, sum, weights);
-    tap(mid.left, mid.center, nearWeight, sum, weights);
-    tap(mid.right, mid.center, nearWeight, sum, weights);
-    tap(below.left, mid.center, farWeight, sum, weights);
-    tap(below.center, mid.center, nearWeight, sum, weights);
-    tap(below.right, mid.center, farWeight, sum, weights);
+    float16_t nearSpace = float16_t(pc.ySpace);
+    float16_t farSpace = float16_t(2.0 * pc.ySpace);
+    tap(above.left, mid.center, farSpace, sum, weights);
+    tap(above.center, mid.center, nearSpace, sum, weights);
+    tap(above.right, mid.center, farSpace, sum, weights);
+    tap(mid.left, mid.center, nearSpace, sum, weights);
+    tap(mid.right, mid.center, nearSpace, sum, weights);
+    tap(below.left, mid.center, farSpace, sum, weights);
+    tap(below.center, mid.center, nearSpace, sum, weights);
+    tap(below.right, mid.center, farSpace, sum, weights);
+    return mix(mid.center, sum / weights, float16_t(yStrength));
+}
+
+f16vec4 crossFilter(Row above, Row mid, Row below) {
+    f16vec4 sum = mid.center, weights = f16vec4(1.0);
+    tap(above.center, mid.center, float16_t(0.0), sum, weights);
+    tap(mid.left, mid.center, float16_t(0.0), sum, weights);
+    tap(mid.right, mid.center, float16_t(0.0), sum, weights);
+    tap(below.center, mid.center, float16_t(0.0), sum, weights);
     return mix(mid.center, sum / weights, float16_t(yStrength));
 }
 
@@ -49,21 +59,10 @@ f16vec4 denoiseRow(uint age, int x, int y, Row above, Row mid, Row below, out bo
     f16vec4 motion = f16vec4(0.0);
 
     if (age >= 2u) {
-        f16vec4 avg = (above.center + below.center + mid.left + mid.right + mid.center) * float16_t(0.2);
-        f16vec4 grad = max(abs(mid.left - mid.right), abs(above.center - below.center));
-        f16vec4 edge = max(grad, float16_t(2.0) * abs(avg - mid.center));
-        f16vec4 keep = smoothstep(float16_t(2.3 * yHi), float16_t(4.0 * yHi), edge);
-        /* A five-tap cross can reverse the contrast of alternating pixels.
-         * Protect coherent high frequencies across the packed word, but
-         * keep suppressing isolated outliers. */
-        f16vec4 detail = mid.center - avg;
-        float16_t pattern = abs((detail.x - detail.y) + (detail.z - detail.w))
-                          - abs(detail.x - detail.z) - abs(detail.y - detail.w);
-        keep = max(keep, smoothstep(float16_t(2.0 * yHi), float16_t(4.0 * yHi), pattern));
-        spatial = mix(mid.center, avg, float16_t(0.90 * yStrength) * (float16_t(1.0) - keep));
-        /* An edge protected above must not vote against its own history. */
-        f16vec4 guide = mix(avg, mid.center, keep);
-        motion = max(abs(guide - prev), abs(mid.center - prev) * float16_t(0.5));
+        /* Keep range-weighted edge preservation on the fast path so
+         * low-contrast textures and shadows are not flattened by a box blur. */
+        spatial = crossFilter(above, mid, below);
+        motion = max(abs(spatial - prev), abs(mid.center - prev) * float16_t(0.5));
     } else {
         spatial = bilateral(above, mid, below);
         if (!reset) {

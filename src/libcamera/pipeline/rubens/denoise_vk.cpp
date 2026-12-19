@@ -487,6 +487,21 @@ struct PushParams {
 
 static_assert(sizeof(PushParams) == 19 * sizeof(uint32_t));
 
+/* Keep in sync with the scalar push constants in shaders/tone.comp. */
+struct ToneParams {
+	int32_t width;
+	int32_t height;
+	int32_t stride;
+	int32_t uvOffset;
+	float toe;
+	float lift;
+	float sStrength;
+	float sharp;
+	float saturation;
+};
+
+static_assert(sizeof(ToneParams) == 9 * sizeof(uint32_t));
+
 int allocDmaBuf(size_t len, int *outFd)
 {
 	static constexpr const char *kHeaps[] = {
@@ -548,6 +563,7 @@ struct ImportedBuf {
 
 struct RubensVulkanDenoise::Impl {
 	int modeEnv = 1; /* 0=off, 1=auto adaptive, 2=strong */
+	int toneEnv = 1; /* 0=raw copy, 1=balanced tone+sharp+sat, 2=punchy */
 	bool attempted = false;
 	bool ready = false;
 	bool warned = false;
@@ -566,6 +582,11 @@ struct RubensVulkanDenoise::Impl {
 	VkPipeline pipeline = VK_NULL_HANDLE_U64;
 	VkDescriptorPool dp = VK_NULL_HANDLE_U64;
 	VkDescriptorSet ds = VK_NULL_HANDLE_U64;
+	VkDescriptorSetLayout toneDsl = VK_NULL_HANDLE_U64;
+	VkPipelineLayout tonePl = VK_NULL_HANDLE_U64;
+	VkShaderModule toneShader = VK_NULL_HANDLE_U64;
+	VkPipeline tonePipeline = VK_NULL_HANDLE_U64;
+	VkDescriptorSet toneDs = VK_NULL_HANDLE_U64;
 	VkCommandPool cmdPool = VK_NULL_HANDLE_U64;
 	VkCommandBuffer cmd = nullptr;
 	VkFence fence = VK_NULL_HANDLE_U64;
@@ -760,6 +781,8 @@ struct RubensVulkanDenoise::Impl {
 
 		if (const char *env = std::getenv("RUBENS_VULKAN_NR"))
 			modeEnv = std::atoi(env);
+		if (const char *env = std::getenv("RUBENS_VULKAN_TONE"))
+			toneEnv = std::atoi(env);
 		if (modeEnv <= 0) {
 			LOG(Rubens, Info) << "Vulkan 3DNR disabled by RUBENS_VULKAN_NR=0";
 			return false;
@@ -996,10 +1019,10 @@ struct RubensVulkanDenoise::Impl {
 			return false;
 		}
 
-		VkDescriptorPoolSize dps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3 };
+		VkDescriptorPoolSize dps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 5 };
 		VkDescriptorPoolCreateInfo dpci = {};
 		dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-		dpci.maxSets = 1;
+		dpci.maxSets = 2;
 		dpci.poolSizeCount = 1;
 		dpci.pPoolSizes = &dps;
 		if (vkCreateDescriptorPool(device, &dpci, nullptr, &dp) != VK_SUCCESS) {
@@ -1014,6 +1037,70 @@ struct RubensVulkanDenoise::Impl {
 		dsai.pSetLayouts = &dsl;
 		if (vkAllocateDescriptorSets(device, &dsai, &ds) != VK_SUCCESS) {
 			warnOnce("vkAllocateDescriptorSets failed");
+			return false;
+		}
+
+		/* Optional lightweight post-processing pass replacing the final copy. */
+		VkDescriptorSetLayoutBinding toneBindings[2] = {};
+		for (uint32_t i = 0; i < 2; ++i) {
+			toneBindings[i].binding = i;
+			toneBindings[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+			toneBindings[i].descriptorCount = 1;
+			toneBindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+		}
+		VkDescriptorSetLayoutCreateInfo tdslci = {};
+		tdslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+		tdslci.bindingCount = 2;
+		tdslci.pBindings = toneBindings;
+		if (vkCreateDescriptorSetLayout(device, &tdslci, nullptr, &toneDsl) != VK_SUCCESS) {
+			warnOnce("tone vkCreateDescriptorSetLayout failed");
+			return false;
+		}
+
+		VkPushConstantRange tpcr = {};
+		tpcr.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+		tpcr.offset = 0;
+		tpcr.size = sizeof(ToneParams);
+		VkPipelineLayoutCreateInfo tplci = {};
+		tplci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+		tplci.setLayoutCount = 1;
+		tplci.pSetLayouts = &toneDsl;
+		tplci.pushConstantRangeCount = 1;
+		tplci.pPushConstantRanges = &tpcr;
+		if (vkCreatePipelineLayout(device, &tplci, nullptr, &tonePl) != VK_SUCCESS) {
+			warnOnce("tone vkCreatePipelineLayout failed");
+			return false;
+		}
+
+		VkShaderModuleCreateInfo tsm = {};
+		tsm.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+		tsm.codeSize = tone_spv_size;
+		tsm.pCode = tone_spv;
+		if (vkCreateShaderModule(device, &tsm, nullptr, &toneShader) != VK_SUCCESS) {
+			warnOnce("tone vkCreateShaderModule failed");
+			return false;
+		}
+
+		VkComputePipelineCreateInfo tcpci = {};
+		tcpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+		tcpci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+		tcpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+		tcpci.stage.module = toneShader;
+		tcpci.stage.pName = "main";
+		tcpci.layout = tonePl;
+		if (vkCreateComputePipelines(device, VK_NULL_HANDLE_U64, 1, &tcpci, nullptr,
+					     &tonePipeline) != VK_SUCCESS) {
+			warnOnce("tone vkCreateComputePipelines failed");
+			return false;
+		}
+
+		VkDescriptorSetAllocateInfo tdsai = {};
+		tdsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+		tdsai.descriptorPool = dp;
+		tdsai.descriptorSetCount = 1;
+		tdsai.pSetLayouts = &toneDsl;
+		if (vkAllocateDescriptorSets(device, &tdsai, &toneDs) != VK_SUCCESS) {
+			warnOnce("tone vkAllocateDescriptorSets failed");
 			return false;
 		}
 
@@ -1045,7 +1132,7 @@ struct RubensVulkanDenoise::Impl {
 
 		ready = true;
 		LOG(Rubens, Info) << "Vulkan 3DNR initialized on " << props.deviceName
-				  << " (mode=" << modeEnv << ")";
+				  << " (mode=" << modeEnv << ", tone=" << toneEnv << ")";
 		return true;
 	}
 
@@ -1061,6 +1148,14 @@ struct RubensVulkanDenoise::Impl {
 				vkDestroyFence(device, fence, nullptr);
 			if (cmdPool && vkDestroyCommandPool)
 				vkDestroyCommandPool(device, cmdPool, nullptr);
+			if (tonePipeline && vkDestroyPipeline)
+				vkDestroyPipeline(device, tonePipeline, nullptr);
+			if (toneShader && vkDestroyShaderModule)
+				vkDestroyShaderModule(device, toneShader, nullptr);
+			if (tonePl && vkDestroyPipelineLayout)
+				vkDestroyPipelineLayout(device, tonePl, nullptr);
+			if (toneDsl && vkDestroyDescriptorSetLayout)
+				vkDestroyDescriptorSetLayout(device, toneDsl, nullptr);
 			if (dp && vkDestroyDescriptorPool)
 				vkDestroyDescriptorPool(device, dp, nullptr);
 			if (pipeline && vkDestroyPipeline)
@@ -1181,13 +1276,13 @@ bool RubensVulkanDenoise::process(int dmaFd, size_t totalBytes, const Size &size
 		: 2.0f;
 	float t = (impl_->modeEnv >= 2)
 		? 1.0f
-		: std::clamp((std::log2(std::max(gainX, 1.0f)) - 0.2f) / 2.4f, 0.0f, 1.0f);
+		: std::clamp((std::log2(std::max(gainX, 1.0f)) - 0.30f) / 2.6f, 0.0f, 1.0f);
 
-	const float sigmaRY = 4.5f + 6.5f * t;
-	const float sigmaYY = 8.0f + 6.0f * t;
-	const float sigmaCC = 10.0f + 10.0f * t;
-	const float strengthY = 0.25f + 0.65f * t;
-	const float strengthUV = 0.65f + 0.35f * t;
+	const float sigmaRY = 5.0f + 7.5f * t;
+	const float sigmaYY = 6.0f + 6.0f * t;
+	const float sigmaCC = 8.0f + 8.0f * t;
+	const float strengthY = 0.25f + 0.50f * t;
+	const float strengthUV = 0.35f + 0.40f * t;
 	/* Keep temporal decay consistent across variable frame intervals (ref: 30 fps). */
 	const float baseAlphaY = 1.0f - std::pow(1.0f - (0.72f - 0.37f * t), dtScale);
 	const float baseAlphaUV = 1.0f - std::pow(1.0f - (0.495f - 0.27f * t), dtScale);
@@ -1211,6 +1306,23 @@ bool RubensVulkanDenoise::process(int dmaFd, size_t totalBytes, const Size &size
 		writes[i].pBufferInfo = &dbi[i];
 	}
 	impl_->vkUpdateDescriptorSets(impl_->device, 3, writes, 0, nullptr);
+
+	if (impl_->toneEnv > 0) {
+		VkDescriptorBufferInfo tdbi[2] = {
+			{ nextBuf.buffer, 0, frameSize },
+			{ currBuf.buffer, 0, frameSize },
+		};
+		VkWriteDescriptorSet twrites[2] = {};
+		for (uint32_t i = 0; i < 2; ++i) {
+			twrites[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+			twrites[i].dstSet = impl_->toneDs;
+			twrites[i].dstBinding = i;
+			twrites[i].descriptorCount = 1;
+			twrites[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+			twrites[i].pBufferInfo = &tdbi[i];
+		}
+		impl_->vkUpdateDescriptorSets(impl_->device, 2, twrites, 0, nullptr);
+	}
 
 	const Point shift = impl_->motion.estimate(luma, stride, size, resetHistory);
 	PushParams params = {};
@@ -1262,7 +1374,9 @@ bool RubensVulkanDenoise::process(int dmaFd, size_t totalBytes, const Size &size
 	VkBufferMemoryBarrier barIn = {};
 	barIn.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
 	barIn.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
-	barIn.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+	barIn.dstAccessMask = (impl_->toneEnv > 0)
+		? VK_ACCESS_SHADER_WRITE_BIT
+		: VK_ACCESS_TRANSFER_WRITE_BIT;
 	barIn.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	barIn.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	barIn.buffer = currBuf.buffer;
@@ -1275,8 +1389,30 @@ bool RubensVulkanDenoise::process(int dmaFd, size_t totalBytes, const Size &size
 				    VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
 				    0, 0, nullptr, 2, bars, 0, nullptr);
 
-	VkBufferCopy region = { 0, 0, frameSize };
-	impl_->vkCmdCopyBuffer(impl_->cmd, nextBuf.buffer, currBuf.buffer, 1, &region);
+	if (impl_->toneEnv > 0) {
+		const bool punchy = impl_->toneEnv >= 2;
+		ToneParams tp = {};
+		tp.width = size.width;
+		tp.height = size.height;
+		tp.stride = stride;
+		tp.uvOffset = ySize;
+		tp.toe = punchy ? 0.035f : 0.025f;
+		tp.lift = punchy ? 0.14f : 0.10f;
+		tp.sStrength = punchy ? 0.36f : 0.26f;
+		tp.sharp = punchy ? 0.55f : 0.45f;
+		tp.saturation = punchy ? 1.18f : 1.13f;
+
+		impl_->vkCmdBindDescriptorSets(impl_->cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+					       impl_->tonePl, 0, 1, &impl_->toneDs, 0, nullptr);
+		impl_->vkCmdBindPipeline(impl_->cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+					 impl_->tonePipeline);
+		impl_->vkCmdPushConstants(impl_->cmd, impl_->tonePl, VK_SHADER_STAGE_COMPUTE_BIT,
+					  0, sizeof(tp), &tp);
+		impl_->vkCmdDispatch(impl_->cmd, groupsX, groupsY, 1);
+	} else {
+		VkBufferCopy region = { 0, 0, frameSize };
+		impl_->vkCmdCopyBuffer(impl_->cmd, nextBuf.buffer, currBuf.buffer, 1, &region);
+	}
 
 	if (impl_->vkEndCommandBuffer(impl_->cmd) != VK_SUCCESS)
 		return false;

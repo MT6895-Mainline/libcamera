@@ -7,7 +7,7 @@ endif
 includes += include_directories('../xaga/composer')
 
 rubens_denoise_spv = custom_target('rubens-denoise-spv',
-    input: 'shaders/denoise.comp',
+    input: ['shaders/denoise.comp', 'shaders/tone.comp'],
     output: 'denoise_spv.h',
     depend_files: ['shaders/history.glsl', 'shaders/denoise_y.glsl', 'shaders/denoise_uv.glsl'],
     command: [find_program('python3'), files('shaders/gen_spv_header.py'), '@OUTPUT@', '@INPUT@'],
