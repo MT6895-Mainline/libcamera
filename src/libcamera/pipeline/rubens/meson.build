@@ -17,6 +17,8 @@ libcamera_internal_sources += files([
     'rubens.cpp',
     'rubens_composer.c',
     'controls.cpp',
+    'denoise.cpp',
+    'denoise_npu.cpp',
     'denoise_vk.cpp',
     'phase.cpp',
     'geometry.c',

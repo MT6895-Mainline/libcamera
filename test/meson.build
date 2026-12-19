@@ -86,6 +86,7 @@ internal_non_parallel_tests = [
 
 if 'rubens' in pipelines
     internal_non_parallel_tests += [{'name': 'rubens-denoise', 'sources': ['rubens-denoise.cpp']}]
+    internal_non_parallel_tests += [{'name': 'rubens-npu', 'sources': ['rubens-npu.cpp']}]
 endif
 
 foreach test : public_tests

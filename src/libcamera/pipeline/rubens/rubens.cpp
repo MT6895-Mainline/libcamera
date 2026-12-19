@@ -62,7 +62,7 @@
 #include "libcamera/internal/v4l2_videodevice.h"
 
 #include "controls.h"
-#include "denoise_vk.h"
+#include "denoise.h"
 #include "isp.h"
 #include "phase.h"
 #include "xaga_meta_blob.h"
@@ -386,7 +386,7 @@ public:
 
 	Stream stream_;
 	RubensControls af_;
-	RubensVulkanDenoise denoise_;
+	RubensDenoise denoise_;
 
 	unsigned int sensorCode_ = 0;
 	Size sensorSize_;
@@ -2046,6 +2046,7 @@ int PipelineHandlerRubens::start(Camera *camera, const ControlList *controls)
 	}
 
 	data_ = data;
+	data->denoise_.start();
 	/* Import capture buffers before statistics and metadata. */
 	ret = data->video_->importBuffers(kBufferCount);
 	if (ret)
@@ -2110,7 +2111,6 @@ int PipelineHandlerRubens::start(Camera *camera, const ControlList *controls)
 	if (ret)
 		goto err_release;
 	data->queuedFocus_ = {};
-	data->denoise_.reset();
 	data->af_.start();
 	data->sensorSetExpGain(std::lround(8e6 / data->lineTimeNs_), kDefaultGain);
 	if (controls) {
@@ -2134,6 +2134,7 @@ err_release:
 	data->video_->releaseBuffers();
 	data->buffersReady_ = false;
 err:
+	data->denoise_.reset();
 	data->sensorPowerOff();
 	data_ = nullptr;
 	return ret;
@@ -2360,8 +2361,14 @@ void PipelineHandlerRubens::captureBufferReady(FrameBuffer *buffer)
 			if (!data->staleFrames_++)
 				LOG(Rubens, Warning) << "stale frame detected (skipped metering)";
 		} else {
-			mapped = mmap(nullptr, total, PROT_READ, MAP_SHARED,
-				      buffer->planes()[0].fd.get(), 0);
+			const int fd = buffer->planes()[0].fd.get();
+			bool write = data->denoise_.backend() == RubensDenoise::Backend::Npu;
+			mapped = mmap(nullptr, total, PROT_READ | (write ? PROT_WRITE : 0),
+				      MAP_SHARED, fd, 0);
+			if (mapped == MAP_FAILED && write) {
+				data->denoise_.fallback();
+				mapped = mmap(nullptr, total, PROT_READ, MAP_SHARED, fd, 0);
+			}
 			if (mapped != MAP_FAILED) {
 				const auto *nv12 = static_cast<const uint8_t *>(mapped);
 				const auto &cfg = data->stream_.configuration();
@@ -2396,11 +2403,9 @@ void PipelineHandlerRubens::captureBufferReady(FrameBuffer *buffer)
 			data->af_.advanceLens();
 			const auto &cfg = data->stream_.configuration();
 			data->denoise_.process(buffer->planes()[0].fd.get(),
-					       frameTotal, cfg.size, cfg.stride,
-					       buffer->metadata().timestamp,
-					       exposure.lines, exposure.gain,
-					       kGainUnity, resetNR,
-					       static_cast<const uint8_t *>(mapped));
+					       static_cast<uint8_t *>(mapped), frameTotal,
+					       cfg.size, cfg.stride, buffer->metadata().timestamp,
+					       exposure.lines, exposure.gain, kGainUnity, resetNR);
 			munmap(mapped, frameTotal);
 		}
 	}
