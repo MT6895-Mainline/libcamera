@@ -84,6 +84,10 @@ internal_non_parallel_tests = [
     {'name': 'mapped-buffer', 'sources': ['mapped-buffer.cpp']},
 ]
 
+if 'rubens' in pipelines
+    internal_non_parallel_tests += [{'name': 'rubens-denoise', 'sources': ['rubens-denoise.cpp']}]
+endif
+
 foreach test : public_tests
     deps = [libcamera_public]
     if 'dependencies' in test

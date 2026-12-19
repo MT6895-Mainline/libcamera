@@ -62,6 +62,7 @@
 #include "libcamera/internal/v4l2_videodevice.h"
 
 #include "controls.h"
+#include "denoise_vk.h"
 #include "isp.h"
 #include "phase.h"
 #include "xaga_meta_blob.h"
@@ -385,6 +386,7 @@ public:
 
 	Stream stream_;
 	RubensControls af_;
+	RubensVulkanDenoise denoise_;
 
 	unsigned int sensorCode_ = 0;
 	Size sensorSize_;
@@ -2108,6 +2110,7 @@ int PipelineHandlerRubens::start(Camera *camera, const ControlList *controls)
 	if (ret)
 		goto err_release;
 	data->queuedFocus_ = {};
+	data->denoise_.reset();
 	data->af_.start();
 	data->sensorSetExpGain(std::lround(8e6 / data->lineTimeNs_), kDefaultGain);
 	if (controls) {
@@ -2146,6 +2149,7 @@ void PipelineHandlerRubens::stopDevice(Camera *camera)
 	data->raw_->setFrameStartEnabled(false);
 	data->streamOff();
 	data->af_.stop();
+	data->denoise_.reset();
 	data->sensorPowerOff();
 
 	data->metaOut_->releaseBuffers();
@@ -2262,6 +2266,24 @@ int PipelineHandlerRubens::queueRequestDevice(Camera *camera, Request *request)
 	return 0;
 }
 
+/* The history belongs to the crop and gains actually applied by the ISP,
+ * which can differ from the controls queued for the next frame. */
+static bool denoiseSceneChanged(const ControlList &previous, const Rectangle &crop,
+				const rubens_frame &isp)
+{
+	auto lastCrop = previous.get(controls::ScalerCrop);
+	auto gains = previous.get(controls::ColourGains);
+	if (!lastCrop || *lastCrop != crop || !gains)
+		return true;
+
+	/* Ignore normal AWB corrections, but discard colour history on a large step. */
+	auto changed = [](float before, unsigned int after) {
+		float current = after / 512.f;
+		return std::max(before, current) > 1.12f * std::min(before, current);
+	};
+	return changed((*gains)[0], isp.red) || changed((*gains)[1], isp.blue);
+}
+
 void PipelineHandlerRubens::captureBufferReady(FrameBuffer *buffer)
 {
 	Request *request = buffer->request();
@@ -2311,15 +2333,17 @@ void PipelineHandlerRubens::captureBufferReady(FrameBuffer *buffer)
 
 	const Rectangle crop(isp.x, isp.y, isp.width, isp.height);
 	auto &md = request->_d()->metadata();
-	bool measured = false;
+	void *mapped = MAP_FAILED;
 	bool repeated = false;
 	/* Use only fresh frames for the sensor and ISP control loops. */
+	size_t frameTotal = 0;
 	if (buffer->planes().size() >= 2 &&
 	    buffer->planes()[0].fd == buffer->planes()[1].fd) {
 		size_t total = 0;
 
 		for (const FrameBuffer::Plane &plane : buffer->planes())
 			total += plane.length;
+		frameTotal = total;
 
 		/* Track repeated kernel buffer timestamps so a stale buffer never
 		 * drives AE/AWB/AF metering. Avoid copying every NV12 frame into a
@@ -2336,10 +2360,10 @@ void PipelineHandlerRubens::captureBufferReady(FrameBuffer *buffer)
 			if (!data->staleFrames_++)
 				LOG(Rubens, Warning) << "stale frame detected (skipped metering)";
 		} else {
-			void *va = mmap(nullptr, total, PROT_READ, MAP_SHARED,
-					buffer->planes()[0].fd.get(), 0);
-			if (va != MAP_FAILED) {
-				const auto *nv12 = static_cast<const uint8_t *>(va);
+			mapped = mmap(nullptr, total, PROT_READ, MAP_SHARED,
+				      buffer->planes()[0].fd.get(), 0);
+			if (mapped != MAP_FAILED) {
+				const auto *nv12 = static_cast<const uint8_t *>(mapped);
 				const auto &cfg = data->stream_.configuration();
 				int exp = exposure.lines, gain = exposure.gain;
 				if (data->sensorAuto_ && exp && gain &&
@@ -2347,8 +2371,6 @@ void PipelineHandlerRubens::captureBufferReady(FrameBuffer *buffer)
 				    data->af_.meter(nv12, cfg.stride, cfg.size, data->lineTimeNs_, exp, gain))
 					data->metered_ = RubensCameraData::Exposure{ exp, gain };
 				data->af_.update(nv12, total, cfg.size, cfg.stride, crop);
-				measured = true;
-				munmap(va, total);
 			}
 		}
 	}
@@ -2368,9 +2390,18 @@ void PipelineHandlerRubens::captureBufferReady(FrameBuffer *buffer)
 				std::lround(exposure.lines * data->lineTimeNs_ / 1000.)));
 		if (exposure.gain)
 			md.set(controls::AnalogueGain, static_cast<float>(exposure.gain) / kGainUnity);
-		if (measured) {
+		if (mapped != MAP_FAILED) {
+			bool resetNR = denoiseSceneChanged(data->lastMetadata_, crop, isp);
 			data->lastMetadata_ = md;
 			data->af_.advanceLens();
+			const auto &cfg = data->stream_.configuration();
+			data->denoise_.process(buffer->planes()[0].fd.get(),
+					       frameTotal, cfg.size, cfg.stride,
+					       buffer->metadata().timestamp,
+					       exposure.lines, exposure.gain,
+					       kGainUnity, resetNR,
+					       static_cast<const uint8_t *>(mapped));
+			munmap(mapped, frameTotal);
 		}
 	}
 	md.set(controls::FrameDuration, static_cast<int64_t>(

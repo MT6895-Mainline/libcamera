@@ -1,0 +1,89 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
+
+/* Each lane owns 4x2 luma pixels and the corresponding pair of UV samples.
+ * One workgroup covers 32x32 pixels. Both planes reuse the same luma reads,
+ * motion offset and filter decision. */
+layout(local_size_x = 8, local_size_y = 16) in;
+layout(std430, binding = 0) readonly buffer InCurr { uint currWords[]; };
+layout(std430, binding = 1) readonly buffer InPrev { uint prevWords[]; };
+layout(std430, binding = 2) writeonly buffer OutNext { uint outWords[]; };
+
+layout(push_constant) uniform Params {
+    int width;
+    int height;
+    int stride;
+    int uvOffset;           /* bytes */
+    uint historyOffset;     /* words */
+    int resetHistory;
+    int dx;
+    int dy;
+    float ySpace;
+    float yRange;
+    float yStrength;
+    float yAlpha;
+    float yMotion;
+    float uvSpace;
+    float uvLuma;
+    float uvRange;
+    float uvStrength;
+    float uvAlpha;
+    float uvMotion;
+} pc;
+
+#include "history.glsl"
+#include "denoise_y.glsl"
+#include "denoise_uv.glsl"
+
+void main() {
+    uint age = beginHistory();
+    int x = int(gl_GlobalInvocationID.x) * 4;
+    int y = int(gl_GlobalInvocationID.y) * 2;
+    int ix = int(gl_LocalInvocationID.x) * 2 + 2;
+    int iy = int(gl_LocalInvocationID.y) + 2;
+
+    /* Replicate the last valid samples in partial workgroups. Inactive
+     * lanes must still fill the tile and participate in both barriers. */
+    int x0 = min(x, (pc.width - 1) & ~3);
+    int y0 = min(y, pc.height - 2);
+    Row top = loadRow(x0, y0);
+    Row bottom = loadRow(x0, y0 + 1);
+    int uvIndex = (pc.uvOffset + y0 / 2 * pc.stride + x0) >> 2;
+    f16vec4 uv = unpackBytes(currWords[uvIndex]);
+    f16vec4 sum = top.center + bottom.center;
+    f16vec3 a = f16vec3(uv.xy, (sum.x + sum.y) * float16_t(0.25));
+    f16vec3 b = f16vec3(uv.zw, (sum.z + sum.w) * float16_t(0.25));
+    if (x0 + 4 > pc.width)
+        b = a;
+    if (x >= pc.width)
+        a = b;
+    sCurr[iy][ix] = a;
+    sCurr[iy][ix + 1] = b;
+    loadBorder();
+    barrier();
+
+    if (x < pc.width && y < pc.height) {
+        bool moving, unused;
+        f16vec4 prevTop = denoiseRow(age, x, y, loadRow(x, y - 1), top, bottom, moving);
+        f16vec4 prevBottom = denoiseRow(age, x, y + 1, top, bottom, loadRow(x, y + 2), unused);
+
+        /* Round odd shifts toward zero on the subsampled chroma grid. */
+        int offset = (pc.dx / 2) * 2 + (pc.dy / 2) * pc.stride;
+        f16vec4 prevUV = reset ? uv : unpackBytes(historyWord(uvIndex * 4 + offset));
+        f16vec4 old = prevTop + prevBottom;
+        vec3 prev0 = vec3(prevUV.xy, (old.x + old.y) * float16_t(0.25));
+        vec3 prev1 = vec3(prevUV.zw, (old.z + old.w) * float16_t(0.25));
+
+        if ((y & 3) == 0) {
+            sampleNoise(moving, top.center, bottom.center, a.xy, b.xy,
+                        sCurr[iy + 1][ix].xy, sCurr[iy + 1][ix + 1].xy);
+        }
+        uint first = filterUV(ix, iy, age, prev0);
+        uint second = filterUV(ix + 1, iy, age, prev1);
+        outWords[uvIndex] = first | (second << 16);
+    }
+    barrier();
+    finishHistory(age);
+}
