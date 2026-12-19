@@ -1324,7 +1324,19 @@ bool RubensVulkanDenoise::process(int dmaFd, size_t totalBytes, const Size &size
 		impl_->vkUpdateDescriptorSets(impl_->device, 2, twrites, 0, nullptr);
 	}
 
-	const Point shift = impl_->motion.estimate(luma, stride, size, resetHistory);
+	Point shift{};
+	if (luma) {
+		struct dma_buf_sync s = {};
+		s.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ;
+		if (::ioctl(dmaFd, DMA_BUF_IOCTL_SYNC, &s) < 0)
+			LOG(Rubens, Debug) << "Vulkan motion DMA_BUF_IOCTL_SYNC start failed: " << errno;
+		shift = impl_->motion.estimate(luma, stride, size, resetHistory);
+		s.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
+		if (::ioctl(dmaFd, DMA_BUF_IOCTL_SYNC, &s) < 0)
+			LOG(Rubens, Debug) << "Vulkan motion DMA_BUF_IOCTL_SYNC end failed: " << errno;
+	} else {
+		shift = impl_->motion.estimate(nullptr, stride, size, resetHistory);
+	}
 	PushParams params = {};
 	params.width = size.width;
 	params.height = size.height;

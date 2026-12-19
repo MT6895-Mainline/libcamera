@@ -30,11 +30,15 @@ std::string lensFor(MediaDevice *media, const MediaEntity *sensor)
 			return entity->deviceNode();
 
 	/* The vendor ISP can register the main lens without an ancillary link.
-	 * Accept a single DW9800V on the main camera bus in that case. */
+	 * On Rubens the DW9800V actuator is driven by the compatible dw9768
+	 * driver and appears as "dw9768 8-000c". Accept a single match on
+	 * known DW9768/DW9800 compatible names. */
 	std::string path;
 	for (const auto *entity : media->entities()) {
-		if (entity->function() != MEDIA_ENT_F_LENS ||
-		    entity->name() != "dw9768 8-000c")
+		if (entity->function() != MEDIA_ENT_F_LENS)
+			continue;
+		const std::string &name = entity->name();
+		if (name.rfind("dw9768 ", 0) != 0 && name.rfind("dw9800 ", 0) != 0)
 			continue;
 		if (!path.empty())
 			return {};

@@ -11,12 +11,22 @@ struct cq;
 
 int rubens_ccd_init(void);
 
+/* Sensor indices matching profiles.h and rubens_tuning_table[]. */
+enum rubens_sensor {
+	RUBENS_SENSOR_IMX582 = 0,
+	RUBENS_SENSOR_IMX596 = 1,
+	RUBENS_SENSOR_GC02M1 = 2,
+	RUBENS_SENSOR_S5K4H7 = 3,
+	RUBENS_SENSOR_COUNT = 4,
+};
+
 /* A metadata buffer belongs to one media request until requestDone. */
 #define RUBENS_MAX_SLOTS 12
 struct rubens_frame {
 	uint32_t x, y, width, height;
 	unsigned int red, blue;
 	unsigned int gain; /* sensor analogue gain, 1024 = 1x */
+	unsigned int sensor; /* enum rubens_sensor */
 };
 
 void rubens_reset_frames(void);

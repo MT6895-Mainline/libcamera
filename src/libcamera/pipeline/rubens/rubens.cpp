@@ -32,6 +32,7 @@
 #include <unistd.h>
 #include <vector>
 
+#include <linux/dma-buf.h>
 #include <linux/media.h>
 #include <linux/media-bus-format.h>
 #include <linux/v4l2-subdev.h>
@@ -2201,7 +2202,8 @@ int PipelineHandlerRubens::queueRequestDevice(Camera *camera, Request *request)
 	auto gains = awb ? data->af_.colourGains() : data->queuedGains_;
 	rubens_frame isp{ static_cast<uint32_t>(crop.x), static_cast<uint32_t>(crop.y),
 			  crop.width, crop.height, gains[0], gains[1],
-			  data->gain_ > 0 ? static_cast<unsigned int>(data->gain_) : 0u };
+			  data->gain_ > 0 ? static_cast<unsigned int>(data->gain_) : 0u,
+			  static_cast<unsigned int>(data->info_->sensor) };
 
 	/* The internal buffers of this frame follow the media request lease. */
 	index = data->slotOf(v4l2Request);
@@ -2370,6 +2372,11 @@ void PipelineHandlerRubens::captureBufferReady(FrameBuffer *buffer)
 				mapped = mmap(nullptr, total, PROT_READ, MAP_SHARED, fd, 0);
 			}
 			if (mapped != MAP_FAILED) {
+				struct dma_buf_sync sync = {};
+				sync.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ;
+				if (::ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync) < 0)
+					LOG(Rubens, Debug) << "DMA_BUF_IOCTL_SYNC start failed: " << strerror(errno);
+
 				const auto *nv12 = static_cast<const uint8_t *>(mapped);
 				const auto &cfg = data->stream_.configuration();
 				int exp = exposure.lines, gain = exposure.gain;
@@ -2378,6 +2385,10 @@ void PipelineHandlerRubens::captureBufferReady(FrameBuffer *buffer)
 				    data->af_.meter(nv12, cfg.stride, cfg.size, data->lineTimeNs_, exp, gain))
 					data->metered_ = RubensCameraData::Exposure{ exp, gain };
 				data->af_.update(nv12, total, cfg.size, cfg.stride, crop);
+
+				sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
+				if (::ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync) < 0)
+					LOG(Rubens, Debug) << "DMA_BUF_IOCTL_SYNC end failed: " << strerror(errno);
 			}
 		}
 	}

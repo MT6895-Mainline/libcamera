@@ -28,8 +28,28 @@ static inline uint32_t rubens_recip(unsigned int cells)
 	return rubens_pair(shift, ((512u << shift) + cells / 2) / cells);
 }
 
+struct rubens_sensor_geo {
+	int sony;
+	uint32_t bayer_phase; /* 0x30070 low 2 bits; used for Sony two-pixel CQs */
+	uint32_t obc;         /* Q12 signed black-level offset for 0x31040[46..49] */
+	unsigned int out_w;   /* CAM_YUV preview output width */
+};
+
+static const struct rubens_sensor_geo rubens_geo[RUBENS_SENSOR_COUNT] = {
+	[RUBENS_SENSOR_IMX582] = { 1, 0u, 0xfffc0000u, 1604u }, /* BGGR, -64.00 */
+	[RUBENS_SENSOR_IMX596] = { 1, 3u, 0xfffc0000u, 1600u }, /* RGGB, -64.00 */
+	[RUBENS_SENSOR_GC02M1] = { 0, 0u, 0xfffbfc00u, 1600u }, /* phase unused (sony=0), -64.25 */
+	[RUBENS_SENSOR_S5K4H7] = { 0, 0u, 0xfffc0000u, 1604u }, /* phase unused (sony=0), -64.00 */
+};
+
+static const struct rubens_sensor_geo *rubens_geo_for(unsigned int sensor)
+{
+	return sensor < RUBENS_SENSOR_COUNT ? &rubens_geo[sensor] : NULL;
+}
+
 static inline uint32_t rubens_geometry_word(unsigned int reg, uint32_t v,
-					    unsigned int w, unsigned int h)
+					    unsigned int w, unsigned int h,
+					    const struct rubens_sensor_geo *geo)
 {
 	const unsigned int pairs = w / 2;
 	const unsigned int rows = h / 2;
@@ -42,7 +62,7 @@ static inline uint32_t rubens_geometry_word(unsigned int reg, uint32_t v,
 
 	/* The sub-CQ selects the physical Bayer phase, BGGR or RGGB. */
 	if (reg == 0x30070)
-		return (v & ~3u) | (w == 4000 ? 0u : 3u);
+		return (v & ~3u) | geo->bayer_phase;
 
 	switch (reg) {
 	case 0x30708: return w << 16;
@@ -156,7 +176,8 @@ int rubens_append(struct cq *cq, unsigned int reg,
 			0x93000000u, 0x0070029cu, 0x02ac0658u, 0x0720e600u, 0x53022c00u,
 			0x01414640u, 0x24800000u, 0x05e02800u, 0x80000000u, 0x00800000u
 		};
-		uint32_t obc = (w == 1600 && h == 1200) ? 0xfffbfc00u : 0xfffc0000u;
+		const struct rubens_sensor_geo *geo = rubens_geo_for(frame->sensor);
+		uint32_t obc = geo ? geo->obc : 0xfffc0000u;
 
 		memcpy(words, src, n * sizeof(*words));
 		if (frame->gain >= 20480u)
@@ -184,21 +205,22 @@ int rubens_append(struct cq *cq, unsigned int reg,
 		}
 	}
 
-	const int sony = w == 4000 || w == 2592;
+	const struct rubens_sensor_geo *geo = rubens_geo_for(frame->sensor);
+	const int sony = geo && geo->sony;
 	const int scaler = base == 0x52540 || base == 0x525c0;
 	if (!sony && (!scaler || (frame->width == w && frame->height == h)))
 		return cq_append(cq, reg, src, n, flags);
 	if (n > sizeof(words) / sizeof(words[0]))
 		return -1;
 	for (unsigned int i = 0; i < n; ++i)
-		words[i] = sony ? rubens_geometry_word(base + 4 * i, src[i], w, h) : src[i];
+		words[i] = sony ? rubens_geometry_word(base + 4 * i, src[i], w, h, geo) : src[i];
 	if (scaler) {
 		struct xaga_crop crop = { frame->x, frame->y, frame->width, frame->height };
 
 		if (n != 9 || words[2] != rubens_pair(1200, 1604))
 			return -1;
 		words[1] = rubens_pair(h, w);
-		if (w == 2592)
+		if (geo && geo->out_w == 1600u)
 			words[2] = rubens_pair(1200, 1600);
 		if (base == 0x52540)
 			xaga_drzs8t_words(words, &crop);
